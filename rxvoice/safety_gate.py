@@ -61,8 +61,9 @@ def clean_disfluencies(transcript: str) -> str:
 
 
 def extract_rx_id(text: str) -> Optional[str]:
-    """Extract normalized RX-XXXX from spoken forms like 'R X 4 0 9 2' or 'RX-4092'."""
-    m = re.search(r"\bR\s*-?\s*X\s*-?\s*(\d[\d\s-]{2,7}\d)\b", text, flags=re.IGNORECASE)
+    """Extract normalized RX-XXXX from spoken forms like 'R X 4 0 9 2', 'R X dash 4092', 'are X-4092', or 'RX-4092'."""
+    normalized = re.sub(r"\b(?:dash|hyphen)\b", "-", text, flags=re.IGNORECASE)
+    m = re.search(r"\b(?:R|are)\s*-?\s*X\s*-?\s*(\d[\d\s-]{2,7}\d)\b", normalized, flags=re.IGNORECASE)
     if m:
         digits = re.sub(r"\D", "", m.group(1))
         return f"RX-{digits}"

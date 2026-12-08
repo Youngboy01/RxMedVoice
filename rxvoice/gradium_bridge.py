@@ -65,6 +65,13 @@ def extract_wav_pcm(wav_bytes: bytes, target_rate: int = 24000) -> Tuple[bytes, 
     return pcm, target_rate
 
 
+_NUM_WORDS = {
+    "0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
+    "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
+    "10": "ten", "11": "eleven", "12": "twelve",
+}
+
+
 def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tuple[bool, List[str]]:
     """Verify every critical token (drug name, digits, strength) survived TTS -> STT."""
     if not critical_tokens:
@@ -77,9 +84,17 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
         t = tok.lower().strip()
         if not t:
             continue
-        # Extract numeric parts (supports multi-number tokens like "875 mg/125 mg")
+        # Extract numeric parts (supports multi-number tokens like "875 mg/125 mg" and spoken words like "one")
         digit_groups = re.findall(r"\d+", t)
-        if digit_groups and all(d in compact for d in digit_groups):
+        if digit_groups:
+            all_digits_ok = all(
+                re.search(rf"(?<!\d){re.escape(d)}(?!\d)", compact)
+                or (d in _NUM_WORDS and re.search(rf"\b{_NUM_WORDS[d]}\b", low))
+                for d in digit_groups
+            )
+            if all_digits_ok:
+                continue
+            missing.append(tok)
             continue
         if t in low or t in compact:
             continue

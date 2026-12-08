@@ -84,6 +84,23 @@ class TestRxVoiceCore(unittest.TestCase):
         )
         self.assertTrue(ok4, f"Multi-number ratio check failed: {missing4}")
 
+        # Spoken number words ("one" -> "1") and no substring false positives ("0" in "6202")
+        ok5, missing5 = check_critical_tokens(
+            "confirmed, I have refilled prescription RX4092 for Apixaban 5mg. You have one refills remaining.",
+            ["RX-4092", "apixaban", "5 mg", "1"],
+        )
+        self.assertTrue(ok5, f"Spoken number word check failed: {missing5}")
+
+        ok6, _ = check_critical_tokens("prescription RX6202 has two refills.", ["0"])
+        self.assertFalse(ok6)
+
+    def test_extract_rx_id_spoken_dash(self):
+        from rxvoice.safety_gate import extract_rx_id
+
+        self.assertEqual(extract_rx_id("prescription R X dash 4092 please"), "RX-4092")
+        self.assertEqual(extract_rx_id("R X hyphen 5 1 0 1"), "RX-5101")
+        self.assertEqual(extract_rx_id("prescription are X-4092 please"), "RX-4092")
+
     def test_multi_drug_resolution_with_fuzzy(self):
         from rxvoice.safety_gate import resolve_drugs
 
