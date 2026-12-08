@@ -105,6 +105,33 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertIn("both eyes", inhaler)
         self.assertIn("twice daily", inhaler)
 
+    def test_gradium_bridge_cache_for_boosted_stt_and_stream_tts(self):
+        import hashlib
+        import tempfile
+        from rxvoice.gradium_bridge import GradiumBridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = GradiumBridge(api_key="dummy", cache_dir=Path(tmp))
+            fake_wav = b"RIFF0000WAVEfmt "
+            boost_sig = "boost-123|apixaban,hydralazine"
+            stt_key = hashlib.sha256(fake_wav + boost_sig.encode("utf-8")).hexdigest()[:16]
+            (Path(tmp) / f"stt_{stt_key}.txt").write_text("refill apixaban", encoding="utf-8")
+
+            text, stt_ms = bridge.stt_wav(
+                fake_wav,
+                keyword_boost_id="boost-123",
+                keywords=["apixaban", "hydralazine"],
+            )
+            self.assertEqual(text, "refill apixaban")
+            self.assertEqual(stt_ms, 0.0)
+
+            tts_key = hashlib.sha256(b"stream|v1|0.0|Hello").hexdigest()[:16]
+            (Path(tmp) / f"tts_stream_{tts_key}.wav").write_bytes(fake_wav)
+            wav_out, ttfa_ms, total_ms = bridge.tts_stream_wav("Hello", voice_id="v1")
+            self.assertEqual(wav_out, fake_wav)
+            self.assertEqual(ttfa_ms, 0.0)
+            self.assertEqual(total_ms, 0.0)
+
     def test_4layer_eval_deterministic(self):
         rows = run_4layer_eval(bridge=None, use_audio=False)
         self.assertEqual(len(rows), 6)

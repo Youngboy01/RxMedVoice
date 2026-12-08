@@ -165,22 +165,35 @@ class GradiumBridge:
         cache_path.write_bytes(resp.content)
         return resp.content, elapsed_ms
 
-    async def _stt_async(self, wav_bytes: bytes) -> str:
+    async def _stt_async(
+        self,
+        wav_bytes: bytes,
+        keyword_boost_id: Optional[str] = None,
+        keywords: Optional[List[str]] = None,
+    ) -> str:
         import gradium
 
         client = gradium.client.GradiumClient(api_key=self.api_key)
         pcm_data, sample_rate = extract_wav_pcm(wav_bytes)
         input_fmt = "pcm"
 
-        # Stream in 1920-byte chunks (typical 40ms-60ms frames)
+        # Stream in 3840-byte chunks (80ms frames at 24kHz 16-bit mono)
         chunk_size = 3840
         transcript_parts: List[str] = []
 
-        async with client.stt_realtime(
-            model_name="default",
-            input_format=input_fmt,
-            json_config={"language": self.language},
-        ) as stt:
+        json_cfg: dict = {"language": self.language}
+        if keywords:
+            json_cfg["keywords"] = keywords
+
+        stt_kwargs: dict = {
+            "model_name": "default",
+            "input_format": input_fmt,
+            "json_config": json_cfg,
+        }
+        if keyword_boost_id:
+            stt_kwargs["keyword_boost_id"] = keyword_boost_id
+
+        async with client.stt_realtime(**stt_kwargs) as stt:
             async def sender():
                 for i in range(0, len(pcm_data), chunk_size):
                     await stt.send_audio(pcm_data[i : i + chunk_size])
@@ -200,26 +213,88 @@ class GradiumBridge:
 
         return " ".join(transcript_parts).strip()
 
-    def stt_wav(self, wav_bytes: bytes) -> Tuple[str, float]:
-        cache_key = hashlib.sha256(wav_bytes).hexdigest()[:16]
+    def stt_wav(
+        self,
+        wav_bytes: bytes,
+        keyword_boost_id: Optional[str] = None,
+        keywords: Optional[List[str]] = None,
+    ) -> Tuple[str, float]:
+        boost_sig = f"{keyword_boost_id or ''}|{','.join(keywords or [])}"
+        cache_key = hashlib.sha256(wav_bytes + boost_sig.encode("utf-8")).hexdigest()[:16]
         cache_path = self.cache_dir / f"stt_{cache_key}.txt"
         if cache_path.exists():
             return cache_path.read_text(encoding="utf-8"), 0.0
 
         t0 = time.perf_counter()
+        coro = self._stt_async(wav_bytes, keyword_boost_id=keyword_boost_id, keywords=keywords)
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():
                 import concurrent.futures
                 with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    text = pool.submit(asyncio.run, self._stt_async(wav_bytes)).result()
+                    text = pool.submit(asyncio.run, coro).result()
             else:
-                text = loop.run_until_complete(self._stt_async(wav_bytes))
+                text = loop.run_until_complete(coro)
         except RuntimeError:
-            text = asyncio.run(self._stt_async(wav_bytes))
+            text = asyncio.run(coro)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         cache_path.write_text(text, encoding="utf-8")
         return text, elapsed_ms
+
+    async def _tts_stream_async(
+        self,
+        text: str,
+        voice_id: str,
+        padding_bonus: float = 0.0,
+    ) -> Tuple[bytes, float, float]:
+        import gradium
+
+        client = gradium.client.GradiumClient(api_key=self.api_key)
+        setup: gradium.TTSSetup = {
+            "model_name": "default",
+            "voice_id": voice_id,
+            "output_format": "wav",
+        }
+        if padding_bonus:
+            setup["json_config"] = {"padding_bonus": padding_bonus}
+
+        t0 = time.perf_counter()
+        ttfa_ms: Optional[float] = None
+        chunks: List[bytes] = []
+        stream = await client.tts_stream(setup, text)
+        async for chunk in stream.iter_bytes():
+            if ttfa_ms is None:
+                ttfa_ms = (time.perf_counter() - t0) * 1000.0
+            chunks.append(chunk)
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return b"".join(chunks), (ttfa_ms or total_ms), total_ms
+
+    def tts_stream_wav(
+        self,
+        text: str,
+        voice_id: Optional[str] = None,
+        padding_bonus: float = 0.0,
+    ) -> Tuple[bytes, float, float]:
+        """Stream TTS via WebSocket and return (wav_bytes, ttfa_ms, total_ms)."""
+        vid = voice_id or self.pick_voice()["uid"]
+        cache_key = hashlib.sha256(f"stream|{vid}|{padding_bonus}|{text}".encode("utf-8")).hexdigest()[:16]
+        cache_path = self.cache_dir / f"tts_stream_{cache_key}.wav"
+        if cache_path.exists():
+            return cache_path.read_bytes(), 0.0, 0.0
+
+        coro = self._tts_stream_async(text, vid, padding_bonus=padding_bonus)
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    wav_bytes, ttfa_ms, total_ms = pool.submit(asyncio.run, coro).result()
+            else:
+                wav_bytes, ttfa_ms, total_ms = loop.run_until_complete(coro)
+        except RuntimeError:
+            wav_bytes, ttfa_ms, total_ms = asyncio.run(coro)
+        cache_path.write_bytes(wav_bytes)
+        return wav_bytes, ttfa_ms, total_ms
 
     def speak_and_verify(
         self,
