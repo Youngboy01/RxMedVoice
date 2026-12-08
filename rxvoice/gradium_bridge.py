@@ -9,6 +9,7 @@ Clean wrapper around Gradium TTS & STT for RxVoice:
 
 import asyncio
 import difflib
+import hashlib
 import io
 import os
 import re
@@ -106,11 +107,13 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
 
 
 class GradiumBridge:
-    def __init__(self, api_key: Optional[str] = None, language: str = "en"):
+    def __init__(self, api_key: Optional[str] = None, language: str = "en", cache_dir: Optional[Path] = None):
         self.api_key = api_key or os.environ.get("GRADIUM_API_KEY", "")
         self.language = language
         self._voice_cache = {}
         self.normalizer = ClinicalNormalizer()
+        self.cache_dir = cache_dir or (Path(__file__).resolve().parent.parent / "outputs" / "cache")
+        self.cache_dir.mkdir(parents=True, exist_ok=True)
 
     def _headers(self) -> dict:
         if not self.api_key:
@@ -136,6 +139,11 @@ class GradiumBridge:
 
     def tts_wav(self, text: str, voice_id: Optional[str] = None, padding_bonus: float = 0.0) -> Tuple[bytes, float]:
         vid = voice_id or self.pick_voice()["uid"]
+        cache_key = hashlib.sha256(f"{vid}|{padding_bonus}|{text}".encode("utf-8")).hexdigest()[:16]
+        cache_path = self.cache_dir / f"tts_{cache_key}.wav"
+        if cache_path.exists():
+            return cache_path.read_bytes(), 0.0
+
         payload = {
             "voice_id": vid,
             "text": text,
@@ -154,6 +162,7 @@ class GradiumBridge:
         )
         resp.raise_for_status()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        cache_path.write_bytes(resp.content)
         return resp.content, elapsed_ms
 
     async def _stt_async(self, wav_bytes: bytes) -> str:
@@ -192,6 +201,11 @@ class GradiumBridge:
         return " ".join(transcript_parts).strip()
 
     def stt_wav(self, wav_bytes: bytes) -> Tuple[str, float]:
+        cache_key = hashlib.sha256(wav_bytes).hexdigest()[:16]
+        cache_path = self.cache_dir / f"stt_{cache_key}.txt"
+        if cache_path.exists():
+            return cache_path.read_text(encoding="utf-8"), 0.0
+
         t0 = time.perf_counter()
         try:
             loop = asyncio.get_event_loop()
@@ -204,6 +218,7 @@ class GradiumBridge:
         except RuntimeError:
             text = asyncio.run(self._stt_async(wav_bytes))
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        cache_path.write_text(text, encoding="utf-8")
         return text, elapsed_ms
 
     def speak_and_verify(
