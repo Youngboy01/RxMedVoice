@@ -1,0 +1,25 @@
+# RxVoice — Hackathon Findings (TensorTonic Gradium Voice Challenge)
+
+All findings below are grounded strictly in observed runs on Gradium TTS/STT (`gradium==0.6.5`) and `outputs/cache/final_v2_run/results.json`.
+
+---
+
+## Finding 1: Raw TTS vs. Clinical Normalization ("Say It Right")
+- **Observation:** On `passages.jsonl` (`rx-001` and `rx-002`), naive Gradium TTS struggled with clinical shorthand (`PO BID`, `qHS`, `nocte`, `NKDA`), dosage ratios (`875 mg/125 mg`), 24-hour times (`08:30`), and alphanumeric IDs (`DEA # FO1234563`), whereas `ClinicalNormalizer` produced clear, unambiguous spoken audio on both passages.
+- **Why it matters:** Furthermore, in our 4-layer evaluation, spelling Rx IDs with bare spaces (`R X 6 2 0 2`) caused both Pass 1 and Pass 2 Gradium TTS to slur `"6 2"` into `"6 do"` / `"6-DU"` (`eval-05`, `12,104.0 ms` with retry). Adding comma-paced digits (`_spell_rx_id`, e.g., `"R X, 6, 2, 0, 2"`) eliminated the slur, passing Layer 4 on Pass 1 and cutting `eval-05` TTS time to **`5,716.1 ms`**.
+
+## Finding 2: Memory Off the Critical Path (`< 12 ms` Preload, `9–60 ms` Reasoning)
+- **Observation:** Following Manthan Gupta's *Voice Agent Memory* architecture, preloading all patient profiles, prescriptions, allergies, LASA pairs, and cached RxNorm/openFDA metadata into RAM took **`11.49 ms`** once at session start, and deterministic safety-gate + SQLite two-phase commit reasoning took **`9.39 ms` to `59.59 ms`** per turn across `eval-01` through `eval-08` (compared to **`3,472.9 ms`–`7,898.1 ms`** for blocking REST TTS).
+- **Why it matters:** Keeping memory and safety checks in RAM prevents database/RAG latency from eating into the real-time voice budget and guarantees zero silent failures via post-commit SQLite verification.
+
+## Finding 3: Symmetric LASA Keyword Boosting + Span Masking Prevents Safety-Gate Collisions
+- **Observation:** Gradium's STT `json_config["keywords"]` enforces a **500-variant** cap, case sensitivity, and single-token splitting. Boosting only a patient's prescribed drug risks masking Look-Alike, Sound-Alike (LASA) mix-ups; conversely, running fuzzy matching over unmasked text caused `"prednisone"` to fuzzy-match `"prednisolone"` (`0.91` similarity), trapping Turn 2 of `eval-10` in an infinite `lasa_disambiguate` loop.
+- **Fix & Result:** Combining **symmetric LASA keyword boosting** (`build_stt_keywords`, `boost=2.0`) with **exact-hit span masking** in `resolve_drugs()` resolved `eval-06` (`dosage_info` for `apixaban` + `ibuprofen`) and enabled `eval-10` multi-turn LASA disambiguation (`lasa_disambiguate` $\rightarrow$ `refill_confirmed`) with **10/10** Layer 3 state accuracy.
+
+## Finding 4: Alphanumeric STT Homophones Require Patient-Scoped Resolution
+- **Observation:** On `eval-07` (`"prescription RX-4092 please"`), Gradium STT transcribed `"RX-4092"` as `"are X-4092"` and `"R X dash 4092"` because `"R"` and `"are"` are acoustic homophones. On `eval-01`, raw caller audio for `"RX-4092"` was transcribed as `"R, X-4090"`.
+- **Fix & Result:** Updating `extract_rx_id()` to normalize spoken homophones (`r`/`are`/`our`, `x`/`ex`, `dash`/`hyphen`), spoken digit words, and fall back to **patient-scoped 3–8 digit matching** against RAM `PatientContext` resolved `eval-07` (`refill_confirmed`) and generalized to arbitrary non-RX prefixes (`eval-09`: `MED-7319` $\rightarrow$ `status_info`, `L1=True`, `L3=True`, `L4=True`).
+
+## Finding 5: Round-Trip Layer 4 Verification Must Account for Spoken Number Words
+- **Observation:** In `eval-01`, Gradium TTS spoke `"1 refills remaining"` clearly, but Gradium STT transcribed `"1"` as **`"one"`**, causing a false `L4=False` (`13,441.8 ms` retry). Meanwhile, `"0"` in `eval-05` had previously passed only via a false-positive substring match inside `"RX6202"`.
+- **Fix & Result:** Enforcing digit-boundary checks (`(?<!\d)...(?!\d)`) plus spoken number-word equivalence (`0`–`12` $\leftrightarrow$ `zero`–`twelve`) and syllable-joined phonetic matching in `check_critical_tokens()` achieved **10/10 Layer 4 audio verification passes** across `eval-01` through `eval-10`.
