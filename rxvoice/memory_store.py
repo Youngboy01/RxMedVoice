@@ -8,6 +8,7 @@ Implements Manthan Gupta's Voice Agent Memory architecture:
 """
 
 import json
+import re
 import sqlite3
 import time
 from dataclasses import dataclass, field
@@ -136,3 +137,58 @@ class PharmacyMemoryStore:
         )
         conn.commit()
         conn.close()
+
+    def build_stt_keywords(self, patient_id: Optional[str] = None, max_variants: int = 500) -> List[str]:
+        """Build a two-tier Gradium STT keyword list from RAM (<1 ms).
+
+        Tier 1: Patient's active Rx drugs, allergies, and symmetric LASA pairs.
+        Tier 2: Cached formulary & common OTC interaction drugs up to Gradium's 500-variant cap.
+        Multi-word/hyphenated names are split into single tokens with lowercase + Title-case forms.
+        """
+        tier1_names: List[str] = []
+        ctx = self.get_patient(patient_id) if patient_id else None
+        if ctx:
+            for rx in ctx.prescriptions:
+                drug = rx.get("drug_name", "")
+                if drug:
+                    tier1_names.append(drug)
+                    for entry in self.lasa_index.get(drug.lower(), []):
+                        tier1_names.append(entry["other"])
+            raw_allergies = (
+                re.split(r"[,;]+", ctx.allergies)
+                if isinstance(ctx.allergies, str)
+                else list(ctx.allergies)
+            )
+            for allergy in raw_allergies:
+                allergy = allergy.strip()
+                if allergy and allergy.lower() != "nkda":
+                    tier1_names.append(allergy)
+
+        tier2_names: List[str] = list(self.drugs_cache.keys()) + [
+            "ibuprofen",
+            "acetaminophen",
+            "aspirin",
+            "naproxen",
+            "diphenhydramine",
+        ]
+
+        variants: List[str] = []
+        seen = set()
+
+        def _add_name(raw: str) -> None:
+            for tok in re.findall(r"[a-zA-Z0-9]+", raw):
+                if len(tok) < 3:
+                    continue
+                for form in (tok.lower(), tok.capitalize()):
+                    if form not in seen:
+                        seen.add(form)
+                        variants.append(form)
+                        if len(variants) >= max_variants:
+                            return
+
+        for name in tier1_names + tier2_names:
+            _add_name(name)
+            if len(variants) >= max_variants:
+                break
+
+        return variants[:max_variants]

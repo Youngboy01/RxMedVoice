@@ -170,6 +170,7 @@ class GradiumBridge:
         wav_bytes: bytes,
         keyword_boost_id: Optional[str] = None,
         keywords: Optional[List[str]] = None,
+        keyword_boost: float = 2.0,
     ) -> str:
         import gradium
 
@@ -183,7 +184,10 @@ class GradiumBridge:
 
         json_cfg: dict = {"language": self.language}
         if keywords:
-            json_cfg["keywords"] = keywords
+            json_cfg["keywords"] = {
+                "words": keywords[:500],
+                "boost": keyword_boost,
+            }
 
         stt_kwargs: dict = {
             "model_name": "default",
@@ -218,15 +222,21 @@ class GradiumBridge:
         wav_bytes: bytes,
         keyword_boost_id: Optional[str] = None,
         keywords: Optional[List[str]] = None,
+        keyword_boost: float = 2.0,
     ) -> Tuple[str, float]:
-        boost_sig = f"{keyword_boost_id or ''}|{','.join(keywords or [])}"
+        boost_sig = f"{keyword_boost_id or ''}|{keyword_boost}|{','.join((keywords or [])[:500])}"
         cache_key = hashlib.sha256(wav_bytes + boost_sig.encode("utf-8")).hexdigest()[:16]
         cache_path = self.cache_dir / f"stt_{cache_key}.txt"
         if cache_path.exists():
             return cache_path.read_text(encoding="utf-8"), 0.0
 
         t0 = time.perf_counter()
-        coro = self._stt_async(wav_bytes, keyword_boost_id=keyword_boost_id, keywords=keywords)
+        coro = self._stt_async(
+            wav_bytes,
+            keyword_boost_id=keyword_boost_id,
+            keywords=keywords,
+            keyword_boost=keyword_boost,
+        )
         try:
             loop = asyncio.get_event_loop()
             if loop.is_running():

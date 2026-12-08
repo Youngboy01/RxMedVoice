@@ -113,7 +113,7 @@ class TestRxVoiceCore(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bridge = GradiumBridge(api_key="dummy", cache_dir=Path(tmp))
             fake_wav = b"RIFF0000WAVEfmt "
-            boost_sig = "boost-123|apixaban,hydralazine"
+            boost_sig = "boost-123|2.0|apixaban,hydralazine"
             stt_key = hashlib.sha256(fake_wav + boost_sig.encode("utf-8")).hexdigest()[:16]
             (Path(tmp) / f"stt_{stt_key}.txt").write_text("refill apixaban", encoding="utf-8")
 
@@ -131,6 +131,27 @@ class TestRxVoiceCore(unittest.TestCase):
             self.assertEqual(wav_out, fake_wav)
             self.assertEqual(ttfa_ms, 0.0)
             self.assertEqual(total_ms, 0.0)
+
+    def test_hybrid_stt_keyword_builder(self):
+        from rxvoice.memory_store import PharmacyMemoryStore
+
+        store = PharmacyMemoryStore()
+        store.preload()
+        # P-102 has hydralazine; symmetric LASA must include hydroxyzine too
+        words = store.build_stt_keywords(patient_id="P-102", max_variants=500)
+        self.assertLessEqual(len(words), 500)
+        self.assertIn("hydralazine", words)
+        self.assertIn("Hydralazine", words)
+        self.assertIn("hydroxyzine", words)
+        self.assertIn("Hydroxyzine", words)
+        # Tier 2 OTC fallback
+        self.assertIn("ibuprofen", words)
+        # Token splitting on hyphenated drugs
+        self.assertIn("amoxicillin", words)
+        self.assertIn("clavulanate", words)
+        # Cap enforcement
+        capped = store.build_stt_keywords(patient_id="P-101", max_variants=6)
+        self.assertEqual(len(capped), 6)
 
     def test_4layer_eval_deterministic(self):
         rows = run_4layer_eval(bridge=None, use_audio=False)

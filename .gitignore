@@ -19,3 +19,6 @@ venv/
 outputs/
 *.wav
 *.pcm
+
+# Internal handoff notes (local only)
+docs/PROJECT_HANDOFF.md
