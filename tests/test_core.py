@@ -1,0 +1,226 @@
+"""
+tests/test_core.py
+Local unit tests for RxVoice deterministic pipeline (data, normalizer, memory, safety gate, eval).
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from rxvoice.build_data import build_all
+from rxvoice.eval_harness import run_4layer_eval
+from rxvoice.gradium_bridge import check_critical_tokens
+from rxvoice.normalizer import ClinicalNormalizer
+
+
+class TestRxVoiceCore(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build_all(fetch_live=False)
+
+    def test_normalizer_rx001_and_rx002(self):
+        norm = ClinicalNormalizer()
+        rx001 = (
+            "Rx: Amoxicillin-clavulanate 875 mg/125 mg PO BID × 7 days. "
+            "Metformin ER 500 mg qHS. Atorvastatin 20 mg nocte. Allergies: NKDA. "
+            "Refills: 0. Dr. S. Okonkwo-Hernández, MBBS, MD. DEA # FO1234563."
+        )
+        out1 = norm.normalize(rx001)
+        self.assertIn("Prescription:", out1)
+        self.assertIn("875 milligrams and 125 milligrams", out1)
+        self.assertIn("by mouth twice daily for 7 days", out1)
+        self.assertIn("extended release", out1)
+        self.assertIn("every night at bedtime", out1)
+        self.assertIn("at night", out1)
+        self.assertIn("no known drug allergies", out1)
+        self.assertIn("D E A number F O 1 2 3 4 5 6 3", out1)
+
+        rx002 = (
+            "Take 1 tablet (5 mg) of apixaban twice daily. Do not take with ibuprofen 400 mg. "
+            "Next INR check 12/12/2026 at 08:30. Pharmacy: Main St. Pharmacy, ph. (415) 555-0142."
+        )
+        out2 = norm.normalize(rx002)
+        self.assertIn("5 milligrams", out2)
+        self.assertIn("I N R", out2)
+        self.assertIn("December 12, 2026 at 8:30 A M", out2)
+        self.assertIn("Main Street Pharmacy", out2)
+        self.assertIn("4 1 5, 5 5 5, 0 1 4 2", out2)
+
+    def test_normalizer_decimal_and_phonetics(self):
+        norm = ClinicalNormalizer()
+        out = norm.normalize("Take apixaban 0.5 mg RX-4092", use_phonetics=True)
+        self.assertIn("uh-pik-suh-ban", out)
+        self.assertIn("zero point five milligrams", out)
+        self.assertIn("R X, 4, 0, 9, 2", out)
+
+    def test_critical_token_checker(self):
+        ok, missing = check_critical_tokens(
+            "Confirmed prescription R X 4 0 9 2 for apixaban 5 milligrams.",
+            ["RX-4092", "apixaban", "5 mg"],
+        )
+        self.assertTrue(ok, f"Unexpected missing tokens: {missing}")
+
+        ok2, missing2 = check_critical_tokens(
+            "Confirmed prescription for aspirin 50 milligrams.",
+            ["apixaban", "15 mg"],
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(len(missing2), 2)
+
+        # Syllable-joined phonetic STT output (e.g. "uh pik suh ban" -> "apixaban")
+        ok3, missing3 = check_critical_tokens(
+            "Confirmed refill for uh pik suh ban 5 milligrams.",
+            ["apixaban", "5 mg"],
+        )
+        self.assertTrue(ok3, f"Syllable-joined check failed: {missing3}")
+
+        # Multi-number ratio tokens (e.g. "875 mg/125 mg" -> "875 milligrams and 125 milligrams")
+        ok4, missing4 = check_critical_tokens(
+            "Safety alert: penicillin allergy conflicts with amoxicillin clavulunate 875 milligrams and 125 milligrams.",
+            ["penicillin", "amoxicillin-clavulanate", "875 mg/125 mg"],
+        )
+        self.assertTrue(ok4, f"Multi-number ratio check failed: {missing4}")
+
+        # Spoken number words ("one" -> "1") and no substring false positives ("0" in "6202")
+        ok5, missing5 = check_critical_tokens(
+            "confirmed, I have refilled prescription RX4092 for Apixaban 5mg. You have one refills remaining.",
+            ["RX-4092", "apixaban", "5 mg", "1"],
+        )
+        self.assertTrue(ok5, f"Spoken number word check failed: {missing5}")
+
+        ok6, _ = check_critical_tokens("prescription RX6202 has two refills.", ["0"])
+        self.assertFalse(ok6)
+
+    def test_extract_rx_id_spoken_dash(self):
+        from rxvoice.safety_gate import extract_rx_id
+
+        self.assertEqual(extract_rx_id("prescription R X dash 4092 please"), "RX-4092")
+        self.assertEqual(extract_rx_id("R X hyphen 5 1 0 1"), "RX-5101")
+        self.assertEqual(extract_rx_id("prescription are X-4092 please"), "RX-4092")
+        self.assertEqual(extract_rx_id("prescription our ex four oh nine two"), "RX-4092")
+        self.assertEqual(
+            extract_rx_id("refill number 4092 please", patient_rx_ids=["RX-4092", "RX-4105"]),
+            "RX-4092",
+        )
+        # Arbitrary prefixes and 3-digit IDs
+        self.assertEqual(extract_rx_id("please refill id-234"), "ID-234")
+        self.assertEqual(extract_rx_id("check pid dash 9274"), "PID-9274")
+        self.assertEqual(
+            extract_rx_id("refill 234 please", patient_rx_ids=["id-234", "xyz-2937"]),
+            "id-234",
+        )
+        # Dose numbers like 500 mg must not false-match an ID
+        self.assertIsNone(extract_rx_id("metformin 500 mg refill", patient_rx_ids=["id-500"]))
+
+    def test_layman_class_fallback(self):
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import process_caller_request
+
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, decision = process_caller_request("I need a refill for my blood thinner please", "P-101", store)
+        self.assertEqual(decision.action, "refill_confirmed")
+        self.assertEqual(decision.drug_name, "apixaban")
+
+    def test_multi_drug_resolution_with_fuzzy(self):
+        from rxvoice.safety_gate import resolve_drugs
+
+        known = ["apixaban", "ibuprofen", "metformin"]
+        best, all_drugs = resolve_drugs("Can I take a pix a ban with ibuprofen?", known)
+        self.assertIn("ibuprofen", all_drugs)
+        self.assertIn("apixaban", all_drugs)
+        self.assertIsNotNone(best)
+
+        # Clean LASA drug must not fuzzy-match its own twin from the same word span
+        best_lasa, all_lasa = resolve_drugs("I meant prednisone 10 milligrams.", ["prednisone", "prednisolone"])
+        self.assertEqual(best_lasa, "prednisone")
+        self.assertEqual(all_lasa, ["prednisone"])
+
+    def test_normalizer_rx_id_comma_pacing(self):
+        norm = ClinicalNormalizer()
+        out = norm.normalize("Check RX-6202, MED-7319, and ID-234.")
+        self.assertIn("R X, 6, 2, 0, 2", out)
+        self.assertIn("M E D, 7, 3, 1, 9", out)
+        self.assertIn("I D, 2, 3, 4", out)
+
+    def test_tougher_clinical_prescriptions(self):
+        norm = ClinicalNormalizer()
+        insulin = norm.normalize("Rx: Insulin glargine U-100 10 units SubQ AC.")
+        self.assertIn("subcutaneous", insulin)
+        self.assertIn("before meals", insulin)
+
+        peds = norm.normalize("Digoxin 0.125 mg PO q12h. Vancomycin 500 mg IVPB q8h.")
+        self.assertIn("zero point one two five milligrams", peds)
+        self.assertIn("every 12 hours", peds)
+        self.assertIn("intravenous piggyback", peds)
+        self.assertIn("every 8 hours", peds)
+
+        inhaler = norm.normalize("Albuterol MDI 2 puffs q6h PRN. Timolol 1 drop OU BID.")
+        self.assertIn("metered dose inhaler", inhaler)
+        self.assertIn("every 6 hours", inhaler)
+        self.assertIn("as needed", inhaler)
+        self.assertIn("both eyes", inhaler)
+        self.assertIn("twice daily", inhaler)
+
+    def test_gradium_bridge_cache_for_boosted_stt_and_stream_tts(self):
+        import hashlib
+        import tempfile
+        from rxvoice.gradium_bridge import GradiumBridge
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bridge = GradiumBridge(api_key="dummy", cache_dir=Path(tmp))
+            fake_wav = b"RIFF0000WAVEfmt "
+            boost_sig = "boost-123|2.0|apixaban,hydralazine"
+            stt_key = hashlib.sha256(fake_wav + boost_sig.encode("utf-8")).hexdigest()[:16]
+            (Path(tmp) / f"stt_{stt_key}.txt").write_text("refill apixaban", encoding="utf-8")
+
+            text, stt_ms = bridge.stt_wav(
+                fake_wav,
+                keyword_boost_id="boost-123",
+                keywords=["apixaban", "hydralazine"],
+            )
+            self.assertEqual(text, "refill apixaban")
+            self.assertEqual(stt_ms, 0.0)
+
+            tts_key = hashlib.sha256(b"stream|v1|0.0|Hello").hexdigest()[:16]
+            (Path(tmp) / f"tts_stream_{tts_key}.wav").write_bytes(fake_wav)
+            wav_out, ttfa_ms, total_ms = bridge.tts_stream_wav("Hello", voice_id="v1")
+            self.assertEqual(wav_out, fake_wav)
+            self.assertEqual(ttfa_ms, 0.0)
+            self.assertEqual(total_ms, 0.0)
+
+    def test_hybrid_stt_keyword_builder(self):
+        from rxvoice.memory_store import PharmacyMemoryStore
+
+        store = PharmacyMemoryStore()
+        store.preload()
+        # P-102 has hydralazine; symmetric LASA must include hydroxyzine too
+        words = store.build_stt_keywords(patient_id="P-102", max_variants=500)
+        self.assertLessEqual(len(words), 500)
+        self.assertIn("hydralazine", words)
+        self.assertIn("Hydralazine", words)
+        self.assertIn("hydroxyzine", words)
+        self.assertIn("Hydroxyzine", words)
+        # Tier 2 OTC fallback
+        self.assertIn("ibuprofen", words)
+        # Token splitting on hyphenated drugs
+        self.assertIn("amoxicillin", words)
+        self.assertIn("clavulanate", words)
+        # Cap enforcement
+        capped = store.build_stt_keywords(patient_id="P-101", max_variants=6)
+        self.assertEqual(len(capped), 6)
+
+    def test_4layer_eval_deterministic(self):
+        rows = run_4layer_eval(bridge=None, use_audio=False)
+        self.assertEqual(len(rows), 8)
+        for row in rows:
+            self.assertTrue(row["L3_state_ok"], f"Failed state check: {row}")
+            self.assertTrue(row["L2_concise"], f"Too verbose: {row}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

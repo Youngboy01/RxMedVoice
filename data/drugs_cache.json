@@ -1,0 +1,77 @@
+{
+  "amoxicillin-clavulanate": {
+    "name": "amoxicillin-clavulanate",
+    "rxcui": "617993",
+    "warnings": "Penicillin-class antibiotic. Do not take if allergic to penicillin."
+  },
+  "apixaban": {
+    "name": "apixaban",
+    "rxcui": "1364430",
+    "warnings": "Anticoagulant. Avoid NSAIDs like ibuprofen due to bleeding risk."
+  },
+  "atorvastatin": {
+    "name": "atorvastatin",
+    "rxcui": "83367",
+    "warnings": "Statin lipid-lowering agent. Report unexplained muscle pain."
+  },
+  "metformin": {
+    "name": "metformin",
+    "rxcui": "6809",
+    "warnings": "Take with meals to reduce gastrointestinal upset."
+  },
+  "hydralazine": {
+    "name": "hydralazine",
+    "rxcui": "5470",
+    "warnings": "Antihypertensive vasodilator. Monitor blood pressure."
+  },
+  "hydroxyzine": {
+    "name": "hydroxyzine",
+    "rxcui": "5553",
+    "warnings": "Antihistamine. May cause drowsiness."
+  },
+  "prednisone": {
+    "name": "prednisone",
+    "rxcui": "8640",
+    "warnings": "Corticosteroid. Take with food; do not stop abruptly."
+  },
+  "prednisolone": {
+    "name": "prednisolone",
+    "rxcui": "8638",
+    "warnings": "Corticosteroid. Monitor blood glucose."
+  },
+  "glipizide": {
+    "name": "glipizide",
+    "rxcui": "4821",
+    "warnings": "Sulfonylurea. Take 30 minutes before breakfast; watch for hypoglycemia."
+  },
+  "glyburide": {
+    "name": "glyburide",
+    "rxcui": "4815",
+    "warnings": "Sulfonylurea. High risk of prolonged hypoglycemia in elderly."
+  },
+  "celecoxib": {
+    "name": "celecoxib",
+    "rxcui": "unknown",
+    "warnings": "Follow prescriber instructions."
+  },
+  "citalopram": {
+    "name": "citalopram",
+    "rxcui": "unknown",
+    "warnings": "Follow prescriber instructions."
+  },
+  "levothyroxine": {
+    "name": "levothyroxine",
+    "rxcui": "10582",
+    "warnings": "Take on an empty stomach 30 to 60 minutes before breakfast."
+  },
+  "ibuprofen": {
+    "name": "ibuprofen",
+    "rxcui": "5640",
+    "warnings": "NSAID. Increases bleeding risk when combined with anticoagulants like apixaban."
+  },
+  "lisinopril": {
+    "name": "lisinopril",
+    "rxcui": "29046",
+    "warnings": "ACE inhibitor. Avoid potassium supplements without physician approval."
+  }
+}

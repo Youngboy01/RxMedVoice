@@ -1,0 +1,8 @@
+[project]
+name = "gradium-challenge"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "gradium>=0.6.5",
+    "requests>=2.34.2",
+]
