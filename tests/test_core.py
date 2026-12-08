@@ -77,6 +77,13 @@ class TestRxVoiceCore(unittest.TestCase):
         )
         self.assertTrue(ok3, f"Syllable-joined check failed: {missing3}")
 
+        # Multi-number ratio tokens (e.g. "875 mg/125 mg" -> "875 milligrams and 125 milligrams")
+        ok4, missing4 = check_critical_tokens(
+            "Safety alert: penicillin allergy conflicts with amoxicillin clavulunate 875 milligrams and 125 milligrams.",
+            ["penicillin", "amoxicillin-clavulanate", "875 mg/125 mg"],
+        )
+        self.assertTrue(ok4, f"Multi-number ratio check failed: {missing4}")
+
     def test_multi_drug_resolution_with_fuzzy(self):
         from rxvoice.safety_gate import resolve_drugs
 

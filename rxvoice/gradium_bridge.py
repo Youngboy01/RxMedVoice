@@ -77,9 +77,9 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
         t = tok.lower().strip()
         if not t:
             continue
-        # Extract numeric parts or drug words
-        digits = re.sub(r"\D", "", t)
-        if digits and digits in compact:
+        # Extract numeric parts (supports multi-number tokens like "875 mg/125 mg")
+        digit_groups = re.findall(r"\d+", t)
+        if digit_groups and all(d in compact for d in digit_groups):
             continue
         if t in low or t in compact:
             continue
