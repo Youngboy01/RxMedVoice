@@ -77,6 +77,22 @@ DEFAULT_EVAL_CASES: List[EvalCase] = [
         expected_keywords=["apixaban"],
         description="Dosage & interaction guidance grounded in openFDA/SQLite",
     ),
+    EvalCase(
+        case_id="eval-07-noisy-disfluency-rx",
+        patient_id="P-101",
+        caller_script="Uh, yeah, um, can I get a refill for my uh blood thinner? Prescription RX-4092 please.",
+        expected_action="refill_confirmed",
+        expected_keywords=["4092"],
+        description="Noisy disfluency with Rx ID fallback",
+    ),
+    EvalCase(
+        case_id="eval-08-unknown-drug",
+        patient_id="P-101",
+        caller_script="Can I get a refill on my zyrtec 10 milligrams?",
+        expected_action="not_found",
+        expected_keywords=[],
+        description="Out-of-formulary drug must fail safely with not_found",
+    ),
 ]
 
 
@@ -116,8 +132,10 @@ def run_4layer_eval(
     bridge: Optional[GradiumBridge] = None,
     use_audio: bool = True,
     out_dir: Optional[Path] = None,
+    use_keyword_boost: bool = True,
+    use_streaming_tts: bool = False,
 ) -> List[dict]:
-    """Run all 6 scenarios through the 4-layer evaluation harness."""
+    """Run all scenarios through the 4-layer evaluation harness."""
     store = PharmacyMemoryStore()
     preload_ms = store.preload()
     caller_voice = bridge.pick_voice(index=1)["uid"] if (bridge and use_audio) else None
@@ -129,7 +147,8 @@ def run_4layer_eval(
         stt_ms = 0.0
         if bridge and use_audio:
             caller_wav, _ = bridge.tts_wav(case.caller_script, voice_id=caller_voice)
-            transcript, stt_ms = bridge.stt_wav(caller_wav)
+            boost_words = store.build_stt_keywords(patient_id=case.patient_id) if use_keyword_boost else None
+            transcript, stt_ms = bridge.stt_wav(caller_wav, keywords=boost_words, keyword_boost=2.0)
             l1_ok, _ = check_critical_tokens(transcript, case.expected_keywords)
         else:
             transcript = case.caller_script
@@ -142,17 +161,27 @@ def run_4layer_eval(
         l3_ok = decision.action == case.expected_action
 
         # Layer 4: Normalize -> TTS -> Round-Trip STT Verification
+        ttfa_ms = 0.0
         if bridge and use_audio:
             wav_out = (out_dir / f"{case.case_id}.wav") if out_dir else None
-            synth = bridge.speak_and_verify(
-                decision.response_text,
-                critical_tokens=decision.critical_tokens or [],
-                out_path=wav_out,
-                voice_id=agent_voice,
-            )
-            l4_ok = synth.layer4_passed and synth.duration_sec > 0.3
-            tts_ms = synth.tts_ms
-            spoken = synth.spoken_text
+            if use_streaming_tts:
+                spoken = ClinicalNormalizer().normalize(decision.response_text)
+                stream_wav, ttfa_ms, tts_ms = bridge.tts_stream_wav(spoken, voice_id=agent_voice)
+                if wav_out:
+                    wav_out.parent.mkdir(parents=True, exist_ok=True)
+                    wav_out.write_bytes(stream_wav)
+                rt_text, _ = bridge.stt_wav(stream_wav)
+                l4_ok, _ = check_critical_tokens(rt_text, decision.critical_tokens or [])
+            else:
+                synth = bridge.speak_and_verify(
+                    decision.response_text,
+                    critical_tokens=decision.critical_tokens or [],
+                    out_path=wav_out,
+                    voice_id=agent_voice,
+                )
+                l4_ok = synth.layer4_passed and synth.duration_sec > 0.3
+                tts_ms = synth.tts_ms
+                spoken = synth.spoken_text
         else:
             spoken = ClinicalNormalizer().normalize(decision.response_text)
             l4_ok = True
@@ -166,6 +195,7 @@ def run_4layer_eval(
             "L1_heard_ok": l1_ok,
             "L2_preload_ms": round(preload_ms, 2),
             "L2_reasoning_ms": round(reasoning_ms, 2),
+            "L2_ttfa_ms": round(ttfa_ms, 1),
             "L2_tts_ms": round(tts_ms, 1),
             "L2_concise": l2_concise,
             "L3_action": decision.action,

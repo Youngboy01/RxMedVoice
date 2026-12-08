@@ -155,7 +155,7 @@ class TestRxVoiceCore(unittest.TestCase):
 
     def test_4layer_eval_deterministic(self):
         rows = run_4layer_eval(bridge=None, use_audio=False)
-        self.assertEqual(len(rows), 6)
+        self.assertEqual(len(rows), 8)
         for row in rows:
             self.assertTrue(row["L3_state_ok"], f"Failed state check: {row}")
             self.assertTrue(row["L2_concise"], f"Too verbose: {row}")
