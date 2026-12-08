@@ -69,6 +69,13 @@ def _spell_alphanumeric(code: str) -> str:
     return " ".join(tokens)
 
 
+def _spell_rx_id(prefix: str, digits: str) -> str:
+    """Spell prescription ID prefix and comma-pace digits of any length for clear TTS."""
+    pfx = " ".join(prefix.upper())
+    digs = ", ".join(digits)
+    return f"{pfx}, {digs}"
+
+
 def _expand_date(match: re.Match) -> str:
     raw = match.group(0)
     for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
@@ -141,10 +148,9 @@ class ClinicalNormalizer:
             out,
         )
         out = re.sub(
-            r"\b(RX-\d+[A-Za-z0-9-]*)\b",
-            lambda m: _spell_alphanumeric(m.group(1)),
+            r"\b([A-Za-z]{2,5})-(\d{3,10})\b",
+            lambda m: _spell_rx_id(m.group(1), m.group(2)),
             out,
-            flags=re.IGNORECASE,
         )
 
         # 5. Expand dosage ratios: 875 mg/125 mg -> 875 milligrams and 125 milligrams

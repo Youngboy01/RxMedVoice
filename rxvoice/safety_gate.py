@@ -160,11 +160,15 @@ def resolve_drugs(text: str, known_drugs: List[str]) -> Tuple[Optional[str], Lis
     low = text.lower()
     exact_hits = [d for d in known_drugs if re.search(rf"\b{re.escape(d)}\b", low)]
 
-    # Always run fuzzy word/bigram/trigram match on remaining drugs for STT misspellings
+    # Mask exact-hit tokens before running fuzzy matching so a clean LASA drug (e.g. "prednisone")
+    # never falsely fuzzy-matches its twin ("prednisolone") from the same word span.
     remaining_drugs = [d for d in known_drugs if d not in exact_hits]
     fuzzy_hits: List[str] = []
     if remaining_drugs:
-        words = re.findall(r"[a-zA-Z-]+", low)
+        masked_low = low
+        for d in exact_hits:
+            masked_low = re.sub(rf"\b{re.escape(d)}\b", " ", masked_low)
+        words = re.findall(r"[a-zA-Z-]+", masked_low)
         candidates = (
             words
             + [f"{words[i]}{words[i+1]}" for i in range(len(words) - 1)]

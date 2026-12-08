@@ -54,7 +54,7 @@ class TestRxVoiceCore(unittest.TestCase):
         out = norm.normalize("Take apixaban 0.5 mg RX-4092", use_phonetics=True)
         self.assertIn("uh-pik-suh-ban", out)
         self.assertIn("zero point five milligrams", out)
-        self.assertIn("R X 4 0 9 2", out)
+        self.assertIn("R X, 4, 0, 9, 2", out)
 
     def test_critical_token_checker(self):
         ok, missing = check_critical_tokens(
@@ -134,6 +134,18 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertIn("ibuprofen", all_drugs)
         self.assertIn("apixaban", all_drugs)
         self.assertIsNotNone(best)
+
+        # Clean LASA drug must not fuzzy-match its own twin from the same word span
+        best_lasa, all_lasa = resolve_drugs("I meant prednisone 10 milligrams.", ["prednisone", "prednisolone"])
+        self.assertEqual(best_lasa, "prednisone")
+        self.assertEqual(all_lasa, ["prednisone"])
+
+    def test_normalizer_rx_id_comma_pacing(self):
+        norm = ClinicalNormalizer()
+        out = norm.normalize("Check RX-6202, MED-7319, and ID-234.")
+        self.assertIn("R X, 6, 2, 0, 2", out)
+        self.assertIn("M E D, 7, 3, 1, 9", out)
+        self.assertIn("I D, 2, 3, 4", out)
 
     def test_tougher_clinical_prescriptions(self):
         norm = ClinicalNormalizer()
