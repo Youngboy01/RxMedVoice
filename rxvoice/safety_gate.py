@@ -60,13 +60,64 @@ def clean_disfluencies(transcript: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
-def extract_rx_id(text: str) -> Optional[str]:
-    """Extract normalized RX-XXXX from spoken forms like 'R X 4 0 9 2', 'R X dash 4092', 'are X-4092', or 'RX-4092'."""
-    normalized = re.sub(r"\b(?:dash|hyphen)\b", "-", text, flags=re.IGNORECASE)
-    m = re.search(r"\b(?:R|are)\s*-?\s*X\s*-?\s*(\d[\d\s-]{2,7}\d)\b", normalized, flags=re.IGNORECASE)
+_SPOKEN_DIGITS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+
+_LAYMAN_CLASS_HINTS = {
+    "blood thinner": ("anticoagulant", "apixaban", "warfarin"),
+    "cholesterol": ("statin", "atorvastatin"),
+    "diabetes": ("metformin",),
+    "blood sugar": ("metformin",),
+    "antibiotic": ("amoxicillin", "amoxicillin-clavulanate"),
+    "blood pressure": ("hydralazine", "lisinopril"),
+    "allergy": ("antihistamine", "hydroxyzine"),
+    "itching": ("hydroxyzine",),
+    "steroid": ("prednisone",),
+}
+
+
+def _normalize_spoken_rx_digits(text: str) -> str:
+    """Convert spoken digit words (e.g. 'four zero nine two') and 'dash'/'hyphen'."""
+    out = re.sub(r"\b(?:dash|hyphen)\b", "-", text, flags=re.IGNORECASE)
+    for word, digit in _SPOKEN_DIGITS.items():
+        out = re.sub(rf"\b{word}\b", digit, out, flags=re.IGNORECASE)
+    return out
+
+
+def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Optional[str]:
+    """Extract normalized RX-XXXX from spoken forms, homophones ('are X', 'our ex'), or patient-scoped digits."""
+    normalized = _normalize_spoken_rx_digits(text)
+    m = re.search(r"\b(?:r|are|our)\s*-?\s*(?:x|ex)\s*-?\s*(\d[\d\s-]{2,7}\d)\b", normalized, flags=re.IGNORECASE)
     if m:
         digits = re.sub(r"\D", "", m.group(1))
         return f"RX-{digits}"
+
+    # Patient-scoped fallback: match any 4+ digit sequence against the patient's known rx_ids in RAM
+    if patient_rx_ids:
+        compact_digits = re.sub(r"(?<=\d)\s+(?=\d)", "", normalized)
+        spoken_nums = re.findall(r"\b\d{4,8}\b", compact_digits)
+        for rx_id in patient_rx_ids:
+            rx_num = re.sub(r"\D", "", rx_id)
+            if rx_num and rx_num in spoken_nums:
+                return rx_id
+    return None
+
+
+def _resolve_layman_drug(text: str, ctx: PatientContext, store: PharmacyMemoryStore) -> Optional[str]:
+    """Fallback: match layman condition/class terms against the patient's active prescriptions."""
+    low = text.lower()
+    for phrase, keywords in _LAYMAN_CLASS_HINTS.items():
+        if phrase in low:
+            matches = []
+            for rx in ctx.prescriptions:
+                drug = rx["drug_name"].lower()
+                warning = store.drugs_cache.get(drug, {}).get("warnings", "").lower()
+                if any(kw in drug or kw in warning for kw in keywords):
+                    matches.append(rx["drug_name"])
+            if len(matches) == 1:
+                return matches[0]
     return None
 
 
@@ -132,10 +183,16 @@ def process_caller_request(
         )
 
     cleaned = clean_disfluencies(raw_transcript)
-    rx_id = extract_rx_id(cleaned)
+    patient_rx_ids = [rx["rx_id"] for rx in ctx.prescriptions]
+    rx_id = extract_rx_id(cleaned, patient_rx_ids=patient_rx_ids)
     intent = detect_intent(cleaned)
     known_drugs = list(store.drugs_cache.keys())
     best_drug, all_drugs = resolve_drugs(cleaned, known_drugs)
+    if not best_drug and not rx_id:
+        layman_drug = _resolve_layman_drug(cleaned, ctx, store)
+        if layman_drug:
+            best_drug = layman_drug
+            all_drugs = [layman_drug]
 
     req = ExtractedRequest(
         cleaned_text=cleaned,

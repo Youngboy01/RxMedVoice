@@ -100,6 +100,22 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(extract_rx_id("prescription R X dash 4092 please"), "RX-4092")
         self.assertEqual(extract_rx_id("R X hyphen 5 1 0 1"), "RX-5101")
         self.assertEqual(extract_rx_id("prescription are X-4092 please"), "RX-4092")
+        self.assertEqual(extract_rx_id("prescription our ex four oh nine two"), "RX-4092")
+        self.assertEqual(
+            extract_rx_id("refill number 4092 please", patient_rx_ids=["RX-4092", "RX-4105"]),
+            "RX-4092",
+        )
+
+    def test_layman_class_fallback(self):
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import process_caller_request
+
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, decision = process_caller_request("I need a refill for my blood thinner please", "P-101", store)
+        self.assertEqual(decision.action, "refill_confirmed")
+        self.assertEqual(decision.drug_name, "apixaban")
 
     def test_multi_drug_resolution_with_fuzzy(self):
         from rxvoice.safety_gate import resolve_drugs
