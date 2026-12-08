@@ -87,21 +87,41 @@ def _normalize_spoken_rx_digits(text: str) -> str:
 
 
 def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Optional[str]:
-    """Extract normalized RX-XXXX from spoken forms, homophones ('are X', 'our ex'), or patient-scoped digits."""
+    """Extract normalized prescription ID (any prefix like RX-4092, id-234, pid-9274, xyz-2937)."""
     normalized = _normalize_spoken_rx_digits(text)
-    m = re.search(r"\b(?:r|are|our)\s*-?\s*(?:x|ex)\s*-?\s*(\d[\d\s-]{2,7}\d)\b", normalized, flags=re.IGNORECASE)
-    if m:
-        digits = re.sub(r"\D", "", m.group(1))
-        return f"RX-{digits}"
 
-    # Patient-scoped fallback: match any 4+ digit sequence against the patient's known rx_ids in RAM
+    # 1. Patient-scoped match first (exact prefix+digits or unique 3-8 digit match not followed by a dose unit)
     if patient_rx_ids:
         compact_digits = re.sub(r"(?<=\d)\s+(?=\d)", "", normalized)
-        spoken_nums = re.findall(r"\b\d{4,8}\b", compact_digits)
+        for rx_id in patient_rx_ids:
+            m_id = re.match(r"^([a-zA-Z]+)-?(\d+)$", rx_id.strip())
+            if m_id:
+                pfx, num = m_id.group(1), m_id.group(2)
+                if re.search(rf"\b{re.escape(pfx)}\s*-?\s*{re.escape(num)}\b", compact_digits, re.IGNORECASE):
+                    return rx_id
+        spoken_nums = [
+            n
+            for n in re.findall(r"\b(\d{3,8})\b", compact_digits)
+            if not re.search(rf"\b{n}\s*(?:mg|mcg|g|ml|milligrams|micrograms|grams|milliliters)\b", compact_digits, re.I)
+        ]
         for rx_id in patient_rx_ids:
             rx_num = re.sub(r"\D", "", rx_id)
             if rx_num and rx_num in spoken_nums:
                 return rx_id
+
+    # 2. Spoken RX homophones (e.g. "R X dash 4092", "are X-4092", "our ex four oh nine two")
+    m = re.search(r"\b(?:r|are|our)\s*-?\s*(?:x|ex)\s*-?\s*(\d[\d\s-]{1,7}\d)\b", normalized, flags=re.IGNORECASE)
+    if m:
+        digits = re.sub(r"\D", "", m.group(1))
+        return f"RX-{digits}"
+
+    # 3. General <2-4 letter prefix>-<3-8 digits> (e.g. "id-234", "pid-9274", "xyz-2937")
+    m_gen = re.search(r"\b([a-zA-Z]{2,4})\s*-\s*(\d[\d\s-]{1,7}\d)\b", normalized)
+    if m_gen:
+        prefix = m_gen.group(1).upper()
+        digits = re.sub(r"\D", "", m_gen.group(2))
+        return f"{prefix}-{digits}"
+
     return None
 
 

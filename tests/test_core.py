@@ -105,6 +105,15 @@ class TestRxVoiceCore(unittest.TestCase):
             extract_rx_id("refill number 4092 please", patient_rx_ids=["RX-4092", "RX-4105"]),
             "RX-4092",
         )
+        # Arbitrary prefixes and 3-digit IDs
+        self.assertEqual(extract_rx_id("please refill id-234"), "ID-234")
+        self.assertEqual(extract_rx_id("check pid dash 9274"), "PID-9274")
+        self.assertEqual(
+            extract_rx_id("refill 234 please", patient_rx_ids=["id-234", "xyz-2937"]),
+            "id-234",
+        )
+        # Dose numbers like 500 mg must not false-match an ID
+        self.assertIsNone(extract_rx_id("metformin 500 mg refill", patient_rx_ids=["id-500"]))
 
     def test_layman_class_fallback(self):
         from rxvoice.memory_store import PharmacyMemoryStore
