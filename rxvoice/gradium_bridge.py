@@ -1,0 +1,248 @@
+"""
+gradium_bridge.py
+Clean wrapper around Gradium TTS & STT for RxVoice:
+- TTS via REST (/post/speech/tts) matching TensorTonic's starter.py
+- STT via GradiumClient WebSocket stream (with WAV chunking)
+- Layer 4 Round-Trip Verification: transcribes generated TTS audio and checks
+  critical clinical keywords, falling back to phonetic respelling on mismatch.
+"""
+
+import asyncio
+import difflib
+import io
+import os
+import re
+import time
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+import requests
+
+from .normalizer import ClinicalNormalizer
+
+API_BASE = "https://api.gradium.ai/api"
+
+
+@dataclass
+class SynthesisResult:
+    wav_bytes: bytes
+    spoken_text: str
+    tts_ms: float
+    roundtrip_transcript: str
+    layer4_passed: bool
+    retried_with_phonetics: bool
+    duration_sec: float
+
+
+def wav_duration_seconds(wav_bytes: bytes) -> float:
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            frames = wf.getnframes()
+            rate = wf.getframerate()
+            return frames / float(rate) if rate else 0.0
+    except Exception:
+        return 0.0
+
+
+def extract_wav_pcm(wav_bytes: bytes, target_rate: int = 24000) -> Tuple[bytes, int]:
+    import audioop
+
+    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+        channels = wf.getnchannels()
+        sampwidth = wf.getsampwidth()
+        rate = wf.getframerate()
+        pcm = wf.readframes(wf.getnframes())
+
+    if channels == 2:
+        pcm = audioop.tomono(pcm, sampwidth, 0.5, 0.5)
+    if sampwidth != 2:
+        pcm = audioop.lin2lin(pcm, sampwidth, 2)
+    if rate != target_rate:
+        pcm, _ = audioop.ratecv(pcm, 2, 1, rate, target_rate, None)
+    return pcm, target_rate
+
+
+def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tuple[bool, List[str]]:
+    """Verify every critical token (drug name, digits, strength) survived TTS -> STT."""
+    if not critical_tokens:
+        return True, []
+    low = roundtrip_text.lower()
+    # Normalize spaced digits in STT output (e.g. "4 0 9 2" -> "4092")
+    compact = re.sub(r"(?<=\d)\s+(?=\d)", "", low)
+    missing = []
+    for tok in critical_tokens:
+        t = tok.lower().strip()
+        if not t:
+            continue
+        # Extract numeric parts or drug words
+        digits = re.sub(r"\D", "", t)
+        if digits and digits in compact:
+            continue
+        if t in low or t in compact:
+            continue
+        # Fuzzy check for drug names (single word or syllable-joined n-grams like "uh pik suh ban")
+        words = re.findall(r"[a-zA-Z]+", low)
+        joined_candidates = list(words)
+        for n in (2, 3, 4):
+            for i in range(len(words) - n + 1):
+                joined_candidates.append("".join(words[i : i + n]))
+        first_word = re.findall(r"[a-zA-Z]+", t)
+        if first_word:
+            target = first_word[0]
+            targets = [target]
+            phonetic = ClinicalNormalizer().phonetic_lexicon.get(target)
+            if phonetic:
+                targets.append(re.sub(r"[^a-z]", "", phonetic.lower()))
+            if any(
+                difflib.SequenceMatcher(None, w, tgt).ratio() >= 0.72
+                for w in joined_candidates
+                for tgt in targets
+            ):
+                continue
+        missing.append(tok)
+    return len(missing) == 0, missing
+
+
+class GradiumBridge:
+    def __init__(self, api_key: Optional[str] = None, language: str = "en"):
+        self.api_key = api_key or os.environ.get("GRADIUM_API_KEY", "")
+        self.language = language
+        self._voice_cache = {}
+        self.normalizer = ClinicalNormalizer()
+
+    def _headers(self) -> dict:
+        if not self.api_key:
+            raise RuntimeError("GRADIUM_API_KEY not found in environment.")
+        return {"x-api-key": self.api_key}
+
+    def pick_voice(self, language: Optional[str] = None, index: int = 0) -> dict:
+        lang = language or self.language
+        cache_key = f"{lang}:{index}"
+        if cache_key not in self._voice_cache:
+            resp = requests.get(
+                f"{API_BASE}/voices/",
+                headers=self._headers(),
+                params={"include_catalog": "true"},
+                timeout=30,
+            )
+            resp.raise_for_status()
+            matches = [v for v in resp.json() if v.get("language") == lang]
+            if not matches:
+                raise RuntimeError(f"No Gradium voices found for language={lang}")
+            self._voice_cache[cache_key] = matches[min(index, len(matches) - 1)]
+        return self._voice_cache[cache_key]
+
+    def tts_wav(self, text: str, voice_id: Optional[str] = None, padding_bonus: float = 0.0) -> Tuple[bytes, float]:
+        vid = voice_id or self.pick_voice()["uid"]
+        payload = {
+            "voice_id": vid,
+            "text": text,
+            "output_format": "wav",
+            "only_audio": True,
+        }
+        if padding_bonus:
+            payload["json_config"] = {"padding_bonus": padding_bonus}
+
+        t0 = time.perf_counter()
+        resp = requests.post(
+            f"{API_BASE}/post/speech/tts",
+            headers=self._headers(),
+            json=payload,
+            timeout=120,
+        )
+        resp.raise_for_status()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return resp.content, elapsed_ms
+
+    async def _stt_async(self, wav_bytes: bytes) -> str:
+        import gradium
+
+        client = gradium.client.GradiumClient(api_key=self.api_key)
+        pcm_data, sample_rate = extract_wav_pcm(wav_bytes)
+        input_fmt = "pcm"
+
+        # Stream in 1920-byte chunks (typical 40ms-60ms frames)
+        chunk_size = 3840
+        transcript_parts: List[str] = []
+
+        async with client.stt_realtime(
+            model_name="default",
+            input_format=input_fmt,
+            json_config={"language": self.language},
+        ) as stt:
+            async def sender():
+                for i in range(0, len(pcm_data), chunk_size):
+                    await stt.send_audio(pcm_data[i : i + chunk_size])
+                    await asyncio.sleep(0.01)
+                await stt.send_eos()
+
+            async def receiver():
+                async for msg in stt:
+                    if msg.get("type") == "text":
+                        txt = msg.get("text", "").strip()
+                        if txt:
+                            transcript_parts.append(txt)
+                    elif msg.get("type") == "end_of_stream":
+                        return
+
+            await asyncio.gather(sender(), receiver())
+
+        return " ".join(transcript_parts).strip()
+
+    def stt_wav(self, wav_bytes: bytes) -> Tuple[str, float]:
+        t0 = time.perf_counter()
+        try:
+            loop = asyncio.get_event_loop()
+            if loop.is_running():
+                import concurrent.futures
+                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                    text = pool.submit(asyncio.run, self._stt_async(wav_bytes)).result()
+            else:
+                text = loop.run_until_complete(self._stt_async(wav_bytes))
+        except RuntimeError:
+            text = asyncio.run(self._stt_async(wav_bytes))
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return text, elapsed_ms
+
+    def speak_and_verify(
+        self,
+        raw_text: str,
+        critical_tokens: Optional[List[str]] = None,
+        out_path: Optional[Path] = None,
+        voice_id: Optional[str] = None,
+    ) -> SynthesisResult:
+        """
+        Normalize text -> synthesize with Gradium TTS -> verify with Gradium STT.
+        If critical tokens are mangled, automatically retry once with phonetic respelling
+        and positive padding_bonus.
+        """
+        spoken = self.normalizer.normalize(raw_text, use_phonetics=False)
+        wav_bytes, tts_ms = self.tts_wav(spoken, voice_id=voice_id)
+        rt_text, _ = self.stt_wav(wav_bytes)
+        passed, _ = check_critical_tokens(rt_text, critical_tokens or [])
+        retried = False
+
+        if not passed:
+            retried = True
+            spoken_phonetic = self.normalizer.normalize(raw_text, use_phonetics=True)
+            wav_bytes, tts_ms_retry = self.tts_wav(spoken_phonetic, voice_id=voice_id, padding_bonus=1.0)
+            tts_ms += tts_ms_retry
+            spoken = spoken_phonetic
+            rt_text, _ = self.stt_wav(wav_bytes)
+            passed, _ = check_critical_tokens(rt_text, critical_tokens or [])
+
+        if out_path:
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_bytes(wav_bytes)
+
+        return SynthesisResult(
+            wav_bytes=wav_bytes,
+            spoken_text=spoken,
+            tts_ms=tts_ms,
+            roundtrip_transcript=rt_text,
+            layer4_passed=passed,
+            retried_with_phonetics=retried,
+            duration_sec=wav_duration_seconds(wav_bytes),
+        )

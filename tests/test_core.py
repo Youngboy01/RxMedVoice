@@ -1,0 +1,117 @@
+"""
+tests/test_core.py
+Local unit tests for RxVoice deterministic pipeline (data, normalizer, memory, safety gate, eval).
+"""
+
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from rxvoice.build_data import build_all
+from rxvoice.eval_harness import run_4layer_eval
+from rxvoice.gradium_bridge import check_critical_tokens
+from rxvoice.normalizer import ClinicalNormalizer
+
+
+class TestRxVoiceCore(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        build_all(fetch_live=False)
+
+    def test_normalizer_rx001_and_rx002(self):
+        norm = ClinicalNormalizer()
+        rx001 = (
+            "Rx: Amoxicillin-clavulanate 875 mg/125 mg PO BID × 7 days. "
+            "Metformin ER 500 mg qHS. Atorvastatin 20 mg nocte. Allergies: NKDA. "
+            "Refills: 0. Dr. S. Okonkwo-Hernández, MBBS, MD. DEA # FO1234563."
+        )
+        out1 = norm.normalize(rx001)
+        self.assertIn("Prescription:", out1)
+        self.assertIn("875 milligrams and 125 milligrams", out1)
+        self.assertIn("by mouth twice daily for 7 days", out1)
+        self.assertIn("extended release", out1)
+        self.assertIn("every night at bedtime", out1)
+        self.assertIn("at night", out1)
+        self.assertIn("no known drug allergies", out1)
+        self.assertIn("D E A number F O 1 2 3 4 5 6 3", out1)
+
+        rx002 = (
+            "Take 1 tablet (5 mg) of apixaban twice daily. Do not take with ibuprofen 400 mg. "
+            "Next INR check 12/12/2026 at 08:30. Pharmacy: Main St. Pharmacy, ph. (415) 555-0142."
+        )
+        out2 = norm.normalize(rx002)
+        self.assertIn("5 milligrams", out2)
+        self.assertIn("I N R", out2)
+        self.assertIn("December 12, 2026 at 8:30 A M", out2)
+        self.assertIn("Main Street Pharmacy", out2)
+        self.assertIn("4 1 5, 5 5 5, 0 1 4 2", out2)
+
+    def test_normalizer_decimal_and_phonetics(self):
+        norm = ClinicalNormalizer()
+        out = norm.normalize("Take apixaban 0.5 mg RX-4092", use_phonetics=True)
+        self.assertIn("uh-pik-suh-ban", out)
+        self.assertIn("zero point five milligrams", out)
+        self.assertIn("R X 4 0 9 2", out)
+
+    def test_critical_token_checker(self):
+        ok, missing = check_critical_tokens(
+            "Confirmed prescription R X 4 0 9 2 for apixaban 5 milligrams.",
+            ["RX-4092", "apixaban", "5 mg"],
+        )
+        self.assertTrue(ok, f"Unexpected missing tokens: {missing}")
+
+        ok2, missing2 = check_critical_tokens(
+            "Confirmed prescription for aspirin 50 milligrams.",
+            ["apixaban", "15 mg"],
+        )
+        self.assertFalse(ok2)
+        self.assertEqual(len(missing2), 2)
+
+        # Syllable-joined phonetic STT output (e.g. "uh pik suh ban" -> "apixaban")
+        ok3, missing3 = check_critical_tokens(
+            "Confirmed refill for uh pik suh ban 5 milligrams.",
+            ["apixaban", "5 mg"],
+        )
+        self.assertTrue(ok3, f"Syllable-joined check failed: {missing3}")
+
+    def test_multi_drug_resolution_with_fuzzy(self):
+        from rxvoice.safety_gate import resolve_drugs
+
+        known = ["apixaban", "ibuprofen", "metformin"]
+        best, all_drugs = resolve_drugs("Can I take a pix a ban with ibuprofen?", known)
+        self.assertIn("ibuprofen", all_drugs)
+        self.assertIn("apixaban", all_drugs)
+        self.assertIsNotNone(best)
+
+    def test_tougher_clinical_prescriptions(self):
+        norm = ClinicalNormalizer()
+        insulin = norm.normalize("Rx: Insulin glargine U-100 10 units SubQ AC.")
+        self.assertIn("subcutaneous", insulin)
+        self.assertIn("before meals", insulin)
+
+        peds = norm.normalize("Digoxin 0.125 mg PO q12h. Vancomycin 500 mg IVPB q8h.")
+        self.assertIn("zero point one two five milligrams", peds)
+        self.assertIn("every 12 hours", peds)
+        self.assertIn("intravenous piggyback", peds)
+        self.assertIn("every 8 hours", peds)
+
+        inhaler = norm.normalize("Albuterol MDI 2 puffs q6h PRN. Timolol 1 drop OU BID.")
+        self.assertIn("metered dose inhaler", inhaler)
+        self.assertIn("every 6 hours", inhaler)
+        self.assertIn("as needed", inhaler)
+        self.assertIn("both eyes", inhaler)
+        self.assertIn("twice daily", inhaler)
+
+    def test_4layer_eval_deterministic(self):
+        rows = run_4layer_eval(bridge=None, use_audio=False)
+        self.assertEqual(len(rows), 6)
+        for row in rows:
+            self.assertTrue(row["L3_state_ok"], f"Failed state check: {row}")
+            self.assertTrue(row["L2_concise"], f"Too verbose: {row}")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

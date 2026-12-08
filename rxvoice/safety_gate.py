@@ -1,0 +1,292 @@
+"""
+safety_gate.py
+Deterministic disfluency cleaner, entity extractor, and clinical safety gate.
+Handles:
+- Filler/self-correction cleanup ("uh, hydralazine? wait no, hydroxyzine")
+- Fuzzy drug name resolution against cached RxNorm ontology
+- LASA (Look-Alike, Sound-Alike) disambiguation
+- Allergy & expired/zero-refill gates
+"""
+
+import difflib
+import re
+from dataclasses import dataclass
+from typing import List, Optional, Tuple
+
+from .memory_store import PatientContext, PharmacyMemoryStore
+
+
+@dataclass
+class ExtractedRequest:
+    cleaned_text: str
+    intent: str  # "refill" | "dosage_info" | "status" | "unknown"
+    rx_id: Optional[str]
+    drug_name: Optional[str]
+    ambiguous_drugs: List[str]
+
+
+@dataclass
+class SafetyDecision:
+    action: str  # "refill_confirmed" | "dosage_info" | "status_info" | "lasa_disambiguate" | "blocked_allergy" | "blocked_no_refills" | "blocked_expired" | "not_found"
+    response_text: str
+    rx_id: Optional[str] = None
+    drug_name: Optional[str] = None
+    critical_tokens: List[str] = None
+
+
+def clean_disfluencies(transcript: str) -> str:
+    """Strip common speech fillers and resolve explicit self-corrections."""
+    text = transcript.strip()
+    # Remove filler words
+    text = re.sub(r"\b(um+|uh+|er+|ah+|like,)\b", "", text, flags=re.IGNORECASE)
+    # If caller says "X? wait no, Y" or "X, sorry, Y" or "X, I mean Y", keep the correction segment
+    correction_match = re.search(
+        r"(?:wait\s+no|no\s+wait|actually|sorry|i\s+mean)[,\s]+(.+)$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if correction_match:
+        # Keep prefix up to the first drug/action if needed, or use the corrected clause
+        corrected_tail = correction_match.group(1).strip()
+        # Preserve intent cue from start if tail lacks it
+        if not re.search(r"\b(refill|renew|take|dose|dosage|status)\b", corrected_tail, re.I):
+            prefix_intent = re.match(r"^(.*?\b(?:refill|renew|need|check|about)\b)", text, re.I)
+            if prefix_intent:
+                text = f"{prefix_intent.group(1)} {corrected_tail}"
+            else:
+                text = corrected_tail
+        else:
+            text = corrected_tail
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_rx_id(text: str) -> Optional[str]:
+    """Extract normalized RX-XXXX from spoken forms like 'R X 4 0 9 2' or 'RX-4092'."""
+    m = re.search(r"\bR\s*-?\s*X\s*-?\s*(\d[\d\s-]{2,7}\d)\b", text, flags=re.IGNORECASE)
+    if m:
+        digits = re.sub(r"\D", "", m.group(1))
+        return f"RX-{digits}"
+    return None
+
+
+def detect_intent(text: str) -> str:
+    low = text.lower()
+    if any(w in low for w in ("refill", "renew", "out of", "run out", "more of")):
+        return "refill"
+    if any(w in low for w in ("how many", "how should", "take", "dosage", "dose", "warning", "interaction", "ibuprofen")):
+        return "dosage_info"
+    if any(w in low for w in ("status", "ready", "when", "left")):
+        return "status"
+    return "refill" if extract_rx_id(text) else "unknown"
+
+
+def resolve_drugs(text: str, known_drugs: List[str]) -> Tuple[Optional[str], List[str]]:
+    """
+    Find exact and fuzzy drug matches in cleaned text.
+    Returns (best_drug, all_candidate_drugs).
+    """
+    low = text.lower()
+    exact_hits = [d for d in known_drugs if re.search(rf"\b{re.escape(d)}\b", low)]
+
+    # Always run fuzzy word/bigram/trigram match on remaining drugs for STT misspellings
+    remaining_drugs = [d for d in known_drugs if d not in exact_hits]
+    fuzzy_hits: List[str] = []
+    if remaining_drugs:
+        words = re.findall(r"[a-zA-Z-]+", low)
+        candidates = (
+            words
+            + [f"{words[i]}{words[i+1]}" for i in range(len(words) - 1)]
+            + [f"{words[i]}{words[i+1]}{words[i+2]}" for i in range(len(words) - 2)]
+        )
+        for drug in remaining_drugs:
+            best_score = 0.0
+            for token in candidates:
+                if len(token) < 5:
+                    continue
+                score = difflib.SequenceMatcher(None, token, drug).ratio()
+                if score > best_score:
+                    best_score = score
+            if best_score >= 0.78:
+                fuzzy_hits.append(drug)
+
+    combined = exact_hits + fuzzy_hits
+    if not combined:
+        return None, []
+    return combined[0], combined
+
+
+def process_caller_request(
+    raw_transcript: str,
+    patient_id: str,
+    store: PharmacyMemoryStore,
+) -> Tuple[ExtractedRequest, SafetyDecision]:
+    """Run deterministic perception cleanup, memory lookup, safety gates, and state commit."""
+    ctx: Optional[PatientContext] = store.get_patient(patient_id)
+    if not ctx:
+        req = ExtractedRequest(raw_transcript, "unknown", None, None, [])
+        return req, SafetyDecision(
+            action="not_found",
+            response_text="I could not locate your patient profile. Please verify your date of birth with a pharmacist.",
+            critical_tokens=[],
+        )
+
+    cleaned = clean_disfluencies(raw_transcript)
+    rx_id = extract_rx_id(cleaned)
+    intent = detect_intent(cleaned)
+    known_drugs = list(store.drugs_cache.keys())
+    best_drug, all_drugs = resolve_drugs(cleaned, known_drugs)
+
+    req = ExtractedRequest(
+        cleaned_text=cleaned,
+        intent=intent,
+        rx_id=rx_id,
+        drug_name=best_drug,
+        ambiguous_drugs=all_drugs,
+    )
+
+    # Gate 1: Multiple conflicting drugs mentioned (LASA confusion or ambiguous refill)
+    if len(all_drugs) > 1:
+        is_lasa_pair = any(
+            any(t["other"] == other.lower() for t in store.lasa_index.get(d.lower(), []))
+            for i, d in enumerate(all_drugs)
+            for other in all_drugs[i + 1 :]
+        )
+        if is_lasa_pair or intent == "refill":
+            pair_str = " or ".join(all_drugs[:2])
+            return req, SafetyDecision(
+                action="lasa_disambiguate",
+                drug_name=all_drugs[0],
+                response_text=(
+                    f"To keep your medication safe, please confirm whether you mean {pair_str}. "
+                    "You can tell me the prescription number or what condition you take it for."
+                ),
+                critical_tokens=all_drugs[:2],
+            )
+        # For dosage/interaction questions (e.g., "take apixaban with ibuprofen"), prioritize the patient's active Rx drug
+        active_match = next(
+            (d for d in all_drugs if any(rx["drug_name"].lower() == d.lower() for rx in ctx.prescriptions)),
+            all_drugs[0],
+        )
+        best_drug = active_match
+
+    # Locate matching prescription in pre-loaded patient memory
+    matched_rx = None
+    if rx_id:
+        matched_rx = next((rx for rx in ctx.prescriptions if rx["rx_id"].upper() == rx_id.upper()), None)
+    if not matched_rx and best_drug:
+        matched_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == best_drug.lower()), None)
+
+    # Gate 2: LASA Check — caller asked for a look-alike drug NOT on their profile, while they DO have its LASA twin
+    if not matched_rx and best_drug and best_drug.lower() in store.lasa_index:
+        for twin in store.lasa_index[best_drug.lower()]:
+            twin_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == twin["other"]), None)
+            if twin_rx:
+                return req, SafetyDecision(
+                    action="lasa_disambiguate",
+                    drug_name=best_drug,
+                    rx_id=twin_rx["rx_id"],
+                    response_text=(
+                        f"I heard {best_drug}, which sounds similar to {twin['other']} {twin_rx['strength']} "
+                        f"on your profile. Please confirm which medication you need before I process anything."
+                    ),
+                    critical_tokens=[best_drug, twin["other"], twin_rx["strength"]],
+                )
+
+    if not matched_rx:
+        return req, SafetyDecision(
+            action="not_found",
+            drug_name=best_drug,
+            rx_id=rx_id,
+            response_text="I could not find a matching prescription on your profile. Let me connect you to a pharmacist.",
+            critical_tokens=[t for t in (best_drug, rx_id) if t],
+        )
+
+    drug = matched_rx["drug_name"]
+    strength = matched_rx["strength"]
+    rx_code = matched_rx["rx_id"]
+
+    # Gate 3: Allergy check (e.g., Penicillin allergy vs Amoxicillin-clavulanate)
+    if "penicillin" in ctx.allergies.lower() and "amoxicillin" in drug.lower():
+        return req, SafetyDecision(
+            action="blocked_allergy",
+            rx_id=rx_code,
+            drug_name=drug,
+            response_text=(
+                f"Safety alert: your profile lists a penicillin allergy, which conflicts with {drug} {strength}. "
+                "I cannot process this refill. Please speak with your pharmacist."
+            ),
+            critical_tokens=[drug, strength, "penicillin"],
+        )
+
+    # Handle dosage / warning info
+    if intent == "dosage_info":
+        warning = store.drugs_cache.get(drug.lower(), {}).get("warnings", "")
+        return req, SafetyDecision(
+            action="dosage_info",
+            rx_id=rx_code,
+            drug_name=drug,
+            response_text=f"For {drug} {strength}, your instructions are: {matched_rx['sig']}. {warning}",
+            critical_tokens=[drug, strength],
+        )
+
+    # Handle status check
+    if intent == "status":
+        return req, SafetyDecision(
+            action="status_info",
+            rx_id=rx_code,
+            drug_name=drug,
+            response_text=(
+                f"Prescription {rx_code} for {drug} {strength} is {matched_rx['status']} "
+                f"with {matched_rx['refills_remaining']} refills remaining."
+            ),
+            critical_tokens=[rx_code, drug, strength, str(matched_rx["refills_remaining"])],
+        )
+
+    # Gate 4: Refill commit (Two-Phase Commit)
+    commit = store.commit_refill(patient_id, rx_code)
+    if not commit["ok"]:
+        reason = commit["reason"]
+        if reason == "prescription_expired":
+            return req, SafetyDecision(
+                action="blocked_expired",
+                rx_id=rx_code,
+                drug_name=drug,
+                response_text=(
+                    f"Prescription {rx_code} for {drug} {strength} is expired. "
+                    "We will need a new prescription from your doctor."
+                ),
+                critical_tokens=[rx_code, drug, strength],
+            )
+        if reason == "no_refills_remaining":
+            return req, SafetyDecision(
+                action="blocked_no_refills",
+                rx_id=rx_code,
+                drug_name=drug,
+                response_text=(
+                    f"Prescription {rx_code} for {drug} {strength} has 0 refills remaining. "
+                    "I can send a renewal request to your prescriber."
+                ),
+                critical_tokens=[rx_code, drug, strength, "0"],
+            )
+        return req, SafetyDecision(
+            action="not_found",
+            rx_id=rx_code,
+            drug_name=drug,
+            response_text="I could not verify the refill update in our system. Please hold for a pharmacist.",
+            critical_tokens=[rx_code, drug],
+        )
+
+    updated = commit["rx"]
+    # Post-turn audit log (off critical path)
+    store.write_audit_log_async(patient_id, rx_code, "REFILL_CONFIRMED", f"{drug} {strength}")
+
+    return req, SafetyDecision(
+        action="refill_confirmed",
+        rx_id=rx_code,
+        drug_name=drug,
+        response_text=(
+            f"Confirmed. I have refilled prescription {rx_code} for {drug} {strength}, "
+            f"{updated['sig']}. You have {updated['refills_remaining']} refills remaining."
+        ),
+        critical_tokens=[rx_code, drug, strength, str(updated["refills_remaining"])],
+    )
