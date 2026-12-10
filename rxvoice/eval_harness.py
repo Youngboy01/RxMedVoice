@@ -207,4 +207,5 @@ def run_4layer_eval(
             "L4_audio_ok": l4_ok,
         })
 
+    store.flush_audit_logs()
     return rows

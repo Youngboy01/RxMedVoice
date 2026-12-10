@@ -36,6 +36,7 @@ class PharmacyMemoryStore:
         self.lasa_pairs: List[dict] = []
         self.lasa_index: Dict[str, List[dict]] = {}
         self.preload_ms: float = 0.0
+        self._audit_threads: List[threading.Thread] = []
 
     def preload(self) -> float:
         """Hydrate all patient state, drug metadata, and LASA pairs off the critical path."""
@@ -50,7 +51,7 @@ class PharmacyMemoryStore:
             self.lasa_index.setdefault(a, []).append({"other": b, "risk": pair["risk"]})
             self.lasa_index.setdefault(b, []).append({"other": a, "risk": pair["risk"]})
 
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
@@ -82,7 +83,7 @@ class PharmacyMemoryStore:
         2. Re-read row from SQLite to verify persistence before returning confirmation.
         3. Sync in-memory cache.
         """
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         cur = conn.cursor()
 
@@ -133,7 +134,7 @@ class PharmacyMemoryStore:
         """Execute the audit log SQLite insert on a background thread."""
         conn: Optional[sqlite3.Connection] = None
         try:
-            conn = sqlite3.connect(self.db_path)
+            conn = sqlite3.connect(self.db_path, timeout=5.0)
             conn.execute(
                 "INSERT INTO refill_audit_log (rx_id, patient_id, action, details) VALUES (?, ?, ?, ?)",
                 (rx_id, patient_id, action, details),
@@ -151,11 +152,20 @@ class PharmacyMemoryStore:
 
     def write_audit_log_async(self, patient_id: str, rx_id: str, action: str, details: str) -> None:
         """Post-turn audit write (runs off the critical path in a daemon thread)."""
-        threading.Thread(
+        self._audit_threads = [t for t in self._audit_threads if t.is_alive()]
+        t = threading.Thread(
             target=self._write_audit_log_sync,
             args=(patient_id, rx_id, action, details),
             daemon=True,
-        ).start()
+        )
+        self._audit_threads.append(t)
+        t.start()
+
+    def flush_audit_logs(self, timeout: float = 2.0) -> None:
+        """Join pending background audit threads and prune finished ones."""
+        for t in list(self._audit_threads):
+            t.join(timeout=timeout)
+        self._audit_threads = [t for t in self._audit_threads if t.is_alive()]
 
     def build_stt_keywords(self, patient_id: Optional[str] = None, max_variants: int = 500) -> List[str]:
         """Build a two-tier Gradium STT keyword list from RAM (<1 ms).

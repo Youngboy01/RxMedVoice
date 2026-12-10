@@ -111,10 +111,12 @@ def fetch_drug_metadata(drug_name: str) -> dict:
 
 
 def init_sqlite_db(db_path: Path):
-    if db_path.exists():
-        db_path.unlink()
-    conn = sqlite3.connect(db_path)
+    for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+        if p.exists():
+            p.unlink()
+    conn = sqlite3.connect(db_path, timeout=5.0)
     cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL;")
     cur.executescript(
         """
         CREATE TABLE patients (

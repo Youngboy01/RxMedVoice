@@ -19,6 +19,8 @@ venv/
 outputs/
 *.wav
 *.pcm
+*.db-wal
+*.db-shm
 
 # Internal handoff notes (local only)
 docs/PROJECT_HANDOFF.md

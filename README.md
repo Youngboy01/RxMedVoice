@@ -94,6 +94,14 @@ flowchart TD
 
 *\*In `eval-01`, raw un-normalized caller TTS (`"RX-4092"`) was transcribed by STT as `"R, X-4090"`; `Apixaban` still resolved `RX-4092` cleanly in L3 and RxVoice's normalized agent output passed L4.*
 
+### Theme 1 A/B Benchmark & 8 kHz Noisy Telephony (`outputs/cache/medium_eval_run/results.json`)
+- **Theme 1 (`rx-001`):** Raw Gradium TTS **failed** (`raw_passed: False`, missing `["twice daily", "extended release", "bedtime", "no known drug allergies"]`); **RxVoice passed** (`rxvoice_passed: True`, `retried_phonetics: False`, `13,723.8 ms`).
+- **8 kHz Noisy Telephony Stress Test:** Downsampling caller audio to **8 kHz mono** with added uniform background noise (`+/- 350` amplitude, `seed=42`) transcribed cleanly (`"how should I take my Apixaban, and can I take ibuprofen with it?"`, `2,527.2 ms`) and passed `L3` (`dosage_info`, `L3_state_ok: True`).
+
+### Scope, Limitations & Metric Provenance
+- **Synthetic Caller Limitation:** Because the TensorTonic notebook environment has no live microphone, `eval-01`–`eval-10` use Gradium TTS to synthesize caller clips; real-world accents, barge-in timing, and PSTN packet loss are outside this benchmark's scope.
+- **Provenance:** `eval-01`–`eval-10` metrics are from `outputs/cache/final_v2_run/results.json` (before moving `write_audit_log_async()` to a background WAL-mode thread); `TTFA=721.9 ms` is from `outputs/cache/stream_smoke/`; Theme 1 A/B (`rx-001`/`rx-002`) and 8 kHz noisy telephony results are from `outputs/cache/medium_eval_run/results.json`.
+
 ---
 
 ## Repository Structure

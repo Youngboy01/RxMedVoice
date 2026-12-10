@@ -223,7 +223,6 @@ class TestRxVoiceCore(unittest.TestCase):
 
     def test_judge_audit_fixes(self):
         import sqlite3
-        import time
         from rxvoice.memory_store import PharmacyMemoryStore
         from rxvoice.safety_gate import process_caller_request
 
@@ -250,7 +249,7 @@ class TestRxVoiceCore(unittest.TestCase):
         _, refill_dec = process_caller_request("Please refill my apixaban RX-4092.", "P-101", store)
         self.assertEqual(refill_dec.action, "refill_confirmed")
         self.assertIn("1 refill remaining.", refill_dec.response_text)
-        time.sleep(0.15)
+        store.flush_audit_logs()
         conn = sqlite3.connect(store.db_path)
         audit_rows = conn.execute("SELECT rx_id, action FROM refill_audit_log WHERE rx_id = 'RX-4092'").fetchall()
         conn.close()
@@ -259,13 +258,11 @@ class TestRxVoiceCore(unittest.TestCase):
     def test_critical_judge_fixes(self):
         import io
         import struct
-        import time
         import wave
         from rxvoice.gradium_bridge import _patch_wav_header, wav_duration_seconds
         from rxvoice.memory_store import PharmacyMemoryStore
         from rxvoice.safety_gate import process_caller_request
 
-        time.sleep(0.15)
         build_all(fetch_live=False)
         store = PharmacyMemoryStore()
         store.preload()
