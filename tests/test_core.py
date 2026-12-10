@@ -125,6 +125,7 @@ class TestRxVoiceCore(unittest.TestCase):
         _, decision = process_caller_request("I need a refill for my blood thinner please", "P-101", store)
         self.assertEqual(decision.action, "refill_confirmed")
         self.assertEqual(decision.drug_name, "apixaban")
+        store.flush_audit_logs()
 
     def test_multi_drug_resolution_with_fuzzy(self):
         from rxvoice.safety_gate import resolve_drugs
@@ -289,6 +290,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(d1.action, "lasa_disambiguate")
         _, d2 = process_caller_request("Sorry, I meant prednisone 10 mg.", "P-103", store, prior_intent=r1.intent)
         self.assertEqual(d2.action, "refill_confirmed")
+        store.flush_audit_logs()
 
         # 4. Streaming WAV header patching (0xFFFFFFFF placeholder -> exact duration)
         buf = io.BytesIO()
@@ -309,6 +311,45 @@ class TestRxVoiceCore(unittest.TestCase):
             dur = wav_duration_seconds(_patch_wav_header(stream_smoke.read_bytes()))
             self.assertGreater(dur, 5.0)
             self.assertLess(dur, 15.0)
+
+    def test_negex_clause_scoped_intent_and_repair(self):
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import detect_intent, process_caller_request
+
+        # 1. Epistemic pseudo-negation ("don't know") must not cancel
+        self.assertEqual(detect_intent("I don't know my Rx number, please refill my apixaban"), "refill")
+        # 2. Clinical pseudo-negation ("don't stop") must not cancel
+        self.assertEqual(detect_intent("My doctor said don't stop my prednisone, can I refill it?"), "refill")
+        # 3. Action-scoped polarity ("don't refill ... check status") -> status
+        self.assertEqual(detect_intent("Actually don't refill my apixaban today, just check its status"), "status")
+        # 4. Interrogative negation ("Should I not take...") -> dosage_info
+        self.assertEqual(detect_intent("Should I not take ibuprofen with apixaban?"), "dosage_info")
+        # 5. Double negation ("Wait, don't cancel my refill!") -> unknown (safe clarify_intent)
+        self.assertEqual(detect_intent("Wait, don't cancel my refill!"), "unknown")
+        # 6. Domain pseudo-negation ("no refills left ... check") -> status
+        self.assertEqual(detect_intent("I have no refills left on metformin, can you check?"), "status")
+
+        # 7. Contrastive drug negation ("Don't refill hydralazine, refill hydroxyzine")
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, dec1 = process_caller_request("Don't refill hydralazine, refill hydroxyzine 25 milligrams.", "P-102", store)
+        self.assertEqual(dec1.action, "refill_confirmed")
+        self.assertEqual(dec1.drug_name, "hydroxyzine")
+        store.flush_audit_logs()
+
+        # 8. Punctuation-tolerant Shriberg self-repair ("Wait, no. Sorry. Hydroxyzine")
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, dec2 = process_caller_request(
+            "Hello, I need a refill on hydralazine? Wait, no. Sorry. Hydroxyzine 25 milligrams.",
+            "P-102",
+            store,
+        )
+        self.assertEqual(dec2.action, "refill_confirmed")
+        self.assertEqual(dec2.drug_name, "hydroxyzine")
+        store.flush_audit_logs()
 
 
 if __name__ == "__main__":

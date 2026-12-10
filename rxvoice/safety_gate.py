@@ -35,30 +35,33 @@ class SafetyDecision:
 
 
 def clean_disfluencies(transcript: str) -> str:
-    """Strip common speech fillers and resolve explicit self-corrections."""
+    """Strip common speech fillers and resolve Shriberg self-repairs with punctuation tolerance."""
     text = transcript.strip()
     # Remove filler words
     text = re.sub(r"\b(um+|uh+|er+|ah+|like,)\b", "", text, flags=re.IGNORECASE)
-    # If caller says "X? wait no, Y" or "X, sorry, Y" or "X, I mean Y", keep the correction segment
-    correction_match = re.search(
-        r"(?:wait\s+no|no\s+wait|actually|sorry|i\s+mean)[,\s]+(.+)$",
-        text,
-        flags=re.IGNORECASE,
+    # Match the last interregnum edit marker (tolerating commas/periods/question marks)
+    matches = list(
+        re.finditer(
+            r"\b(?:wait[,\.\?!\s]+no|no[,\.\?!\s]+wait|actually|sorry|i\s+meant?|rather)\b[,\.\?!\s]+",
+            text,
+            flags=re.IGNORECASE,
+        )
     )
-    if correction_match:
-        # Keep prefix up to the first drug/action if needed, or use the corrected clause
-        corrected_tail = correction_match.group(1).strip()
-        # Preserve intent cue from start if tail lacks it
-        if not re.search(r"\b(refill|renew|take|dose|dosage|status)\b", corrected_tail, re.I):
-            prefix_intent = re.match(r"^(.*?\b(?:refill|renew|check|about)\b)", text, re.I) or re.match(
-                r"^(.*?\bneed\b)", text, re.I
-            )
-            if prefix_intent:
-                text = f"{prefix_intent.group(1)} {corrected_tail}"
+    if matches:
+        corrected_tail = text[matches[-1].end() :].strip()
+        if corrected_tail:
+            # Preserve intent cue from prefix before the first edit marker if tail lacks it
+            if not re.search(r"\b(refill|renew|take|dose|dosage|status|check)\b", corrected_tail, re.I):
+                prefix = text[: matches[0].start()]
+                prefix_intent = re.match(r"^(.*?\b(?:refill|renew|check|status|about)\b)", prefix, re.I) or re.match(
+                    r"^(.*?\bneed\b)", prefix, re.I
+                )
+                if prefix_intent:
+                    text = f"{prefix_intent.group(1)} {corrected_tail}"
+                else:
+                    text = corrected_tail
             else:
                 text = corrected_tail
-        else:
-            text = corrected_tail
     return re.sub(r"\s+", " ", text).strip()
 
 
@@ -172,17 +175,100 @@ def _resolve_layman_drug(text: str, ctx: PatientContext, store: PharmacyMemorySt
     return None
 
 
+_PSEUDO_NEG_PATTERNS = (
+    r"\bdon'?t\s+know\b",
+    r"\bdo\s+not\s+know\b",
+    r"\bnot\s+sure\b",
+    r"\bdon'?t\s+remember\b",
+    r"\bdo\s+not\s+remember\b",
+    r"\bdon'?t\s+have\b",
+    r"\bdo\s+not\s+have\b",
+    r"\bdon'?t\s+stop\b",
+    r"\bdo\s+not\s+stop\b",
+    r"\bno\s+refills?\b",
+    r"\bzero\s+refills?\b",
+)
+
+
+def _split_clauses(text: str) -> List[str]:
+    parts = re.split(r"[,\.\;\?\!]+|\b(?:but|however|instead|rather|except)\b", text.lower())
+    return [p.strip() for p in parts if p.strip()]
+
+
+def _mask_pseudo_negations(clause: str) -> str:
+    out = clause
+    for pat in _PSEUDO_NEG_PATTERNS:
+        out = re.sub(pat, " ", out, flags=re.IGNORECASE)
+    return out
+
+
+def _clause_has_negation(clause: str) -> bool:
+    masked = _mask_pseudo_negations(clause)
+    return bool(re.search(r"\b(?:don'?t|do\s+not|not|no|never|won'?t|can'?t|cannot|hold\s+off)\b", masked))
+
+
+def _filter_negated_drugs(text: str, all_drugs: List[str]) -> List[str]:
+    """In contrastive utterances ('don't refill X, refill Y'), drop drugs appearing only in negated clauses."""
+    if len(all_drugs) <= 1:
+        return all_drugs
+    clauses = _split_clauses(text)
+    affirmed_drugs = []
+    for d in all_drugs:
+        in_affirmed = any(
+            re.search(rf"\b{re.escape(d.lower())}\b", c) and not _clause_has_negation(c)
+            for c in clauses
+        )
+        if in_affirmed:
+            affirmed_drugs.append(d)
+    return affirmed_drugs if affirmed_drugs else all_drugs
+
+
 def detect_intent(text: str) -> str:
-    low = text.lower()
-    if re.search(r"\b(?:don'?t|do\s+not|never\s*mind|cancel|stop)\b", low):
-        return "cancel"
-    if any(w in low for w in ("refill", "renew", "out of", "run out", "more of")):
-        return "refill"
-    if any(w in low for w in ("how many", "how should", "take", "dosage", "dose", "warning", "interaction", "ibuprofen")):
-        return "dosage_info"
-    if any(w in low for w in ("status", "ready", "when", "left")):
+    """Clause-scoped NegEx/ConText + action-polarity intent detection."""
+    clauses = _split_clauses(text)
+    affirmed = set()
+    negated = set()
+    double_neg = False
+
+    for clause in clauses:
+        masked = _mask_pseudo_negations(clause)
+        has_neg = bool(re.search(r"\b(?:don'?t|do\s+not|not|no|never|won'?t|can'?t|cannot|hold\s+off)\b", masked))
+        is_cancel_cue = bool(re.search(r"\b(?:cancel|never\s*mind|forget\s+it)\b", masked))
+        is_dosage_cue = bool(
+            re.search(
+                r"\b(?:how\s+many|how\s+should|can\s+i\s+take|should\s+i|is\s+it\s+(?:safe|okay)|what\s+if|dosage|dose|warning|interaction|interact|side\s+effect|with\s+it|without\s+food|with\s+food)\b",
+                masked,
+            )
+        )
+        is_status_cue = bool(re.search(r"\b(?:status|ready|when|left|check)\b", masked))
+        is_refill_cue = bool(re.search(r"\b(?:refill|renew|out\s+of|run\s+out|more\s+of)\b", masked))
+
+        if has_neg and is_cancel_cue:
+            double_neg = True
+            continue
+        if is_dosage_cue:
+            affirmed.add("dosage_info")
+        if is_status_cue and not (has_neg and not is_dosage_cue):
+            affirmed.add("status")
+        if is_refill_cue:
+            if has_neg:
+                negated.add("refill")
+            else:
+                affirmed.add("refill")
+        if is_cancel_cue:
+            affirmed.add("cancel")
+
+    if double_neg and not (affirmed - {"refill"}):
+        return "unknown"
+    if "status" in affirmed:
         return "status"
-    return "refill" if extract_rx_id(text) else "unknown"
+    if "dosage_info" in affirmed:
+        return "dosage_info"
+    if "refill" in affirmed:
+        return "refill"
+    if "cancel" in affirmed or "refill" in negated:
+        return "cancel"
+    return "refill" if (extract_rx_id(text) and not negated) else "unknown"
 
 
 def resolve_drugs(text: str, known_drugs: List[str]) -> Tuple[Optional[str], List[str]]:
@@ -249,6 +335,9 @@ def process_caller_request(
 
     known_drugs = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
     best_drug, all_drugs = resolve_drugs(cleaned, known_drugs)
+    if len(all_drugs) > 1:
+        all_drugs = _filter_negated_drugs(cleaned, all_drugs)
+        best_drug = all_drugs[0] if all_drugs else best_drug
     if not best_drug and not rx_id:
         layman_drug = _resolve_layman_drug(cleaned, ctx, store)
         if layman_drug:

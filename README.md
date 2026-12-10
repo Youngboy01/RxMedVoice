@@ -52,9 +52,10 @@ flowchart TD
    - **Tier 1:** The caller's active Rx drugs, allergies, and **both sides of every LASA pair** symmetrically (so STT never masks a caller's LASA mix-up).
    - **Tier 2:** Cached formulary and common OTC interaction drugs (`ibuprofen`, `acetaminophen`, `aspirin`, etc.).
 3. **Disfluency Cleanup & Context-First Resolution (`safety_gate.py`):**
-   - `clean_disfluencies()` strips fillers (`um`, `uh`) and resolves self-corrections (*"hydralazine? wait no, hydroxyzine"*).
+   - `clean_disfluencies()` implements punctuation-tolerant **Shriberg self-repair** (`Reparandum * Interregnum Repair`), stripping fillers (`um`, `uh`) and resolving stacked edit markers (`"Wait, no. Sorry. Hydroxyzine"`).
+   - `detect_intent()` implements **Clause-Scoped NegEx/ConText + Action-Polarity**, masking `[PSEU]` pseudo-negations (`don't know`, `do not stop`, `no refills`), guarding interrogatives (`should I not take...` $\rightarrow$ `dosage_info`), routing double negatives (`don't cancel` $\rightarrow$ `clarify_intent`), and evaluating action polarity per clause.
    - `extract_rx_id()` normalizes spoken homophones (`r`/`are`/`our`, `x`/`ex`, `dash`/`hyphen`), spoken digit words (`zero`–`nine`, `oh`), and falls back to **patient-scoped 3–8 digit matching** against RAM `PatientContext` (supporting arbitrary prefixes like `RX-4092`, `MED-7319`, `ID-234`, while guarding against dose-unit collisions like `500 mg`).
-   - `resolve_drugs()` matches exact drug names, **masks matched spans**, and runs fuzzy unigram/bigram/trigram matching on remaining tokens—preventing clean LASA drugs like `prednisone` from falsely fuzzy-matching `prednisolone`.
+   - `resolve_drugs()` + `_filter_negated_drugs()` match exact drug names, **mask matched spans** before fuzzy matching, and drop negated drugs in contrastive turns (*"Don't refill hydralazine, refill hydroxyzine"*).
    - `_resolve_layman_drug()` maps layman terms (`"blood thinner"`, `"cholesterol"`, `"antibiotic"`) via `drugs_cache.json` when only one matching active Rx exists.
 4. **Deterministic Safety Gates & Two-Phase Commit (`safety_gate.py` + `memory_store.py`):**
    - Enforces explicit `cancel` / `clarify_intent` guards (so `"unknown"` or negated intents never auto-refill), LASA disambiguation (with multi-turn `prior_intent` support), generalized direct + cross-reactive allergy blocks, dosage/interaction guidance, singular/plural refill grammar, and atomic WAL-mode SQLite decrement + read-back verification before speech is generated. Audit logs are dispatched on a tracked background thread (`flush_audit_logs()`).
@@ -126,7 +127,7 @@ RxMedVoice/
 │   ├── lasa_pairs.json
 │   ├── pronunciation_lexicon.json
 │   └── pharmacy.db
-├── tests/                          # Deterministic unit & regression tests (13/13 passing)
+├── tests/                          # Deterministic unit & regression tests (14/14 passing)
 │   └── test_core.py
 ├── docs/
 │   └── FINDINGS.md                 # 5 data-backed findings for TensorTonic submission
