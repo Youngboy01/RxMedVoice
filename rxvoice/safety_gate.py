@@ -34,22 +34,45 @@ class SafetyDecision:
     critical_tokens: List[str] = None
 
 
+_POLITE_IDIOM_RE = re.compile(
+    r"[,\.\s]*\b(?:sorry\s+to\s+bother(?:\s+you)?|sorry\s+about\s+that|excuse\s+me)\b[\.\?!]*",
+    flags=re.IGNORECASE,
+)
+_NON_CONTENT_TAIL_RE = re.compile(
+    r"^(?:to\s+bother(?:\s+you)?|about\s+that|please|thanks|thank\s+you)[\.\?!\s]*$",
+    flags=re.IGNORECASE,
+)
+
+
 def clean_disfluencies(transcript: str) -> str:
-    """Strip common speech fillers and resolve Shriberg self-repairs with punctuation tolerance."""
+    """Strip fillers, partial-word cutoffs, rough-copy repetitions, and resolve Shriberg self-repairs."""
     text = transcript.strip()
-    # Remove filler words
+    # 1. Remove polite idioms so "sorry to bother you" never triggers a self-repair wipe
+    text = _POLITE_IDIOM_RE.sub(" ", text)
+    # 2. Remove filler words
     text = re.sub(r"\b(um+|uh+|er+|ah+|like,)\b", "", text, flags=re.IGNORECASE)
-    # Match the last interregnum edit marker (tolerating commas/periods/question marks)
+    # 3. Strip hyphenated partial-word cutoffs (e.g. "hydro- hydroxyzine" -> "hydroxyzine")
+    text = re.sub(r"\b[a-zA-Z]{1,6}-\s+(?=[a-zA-Z])", "", text)
+    # 4. Collapse 1-to-3 word alphabetic rough-copy repetitions (skipping digits/IDs)
+    for _ in range(2):
+        text = re.sub(
+            r"\b([a-zA-Z]+(?:\s+[a-zA-Z]+){0,2})[\s,-]+\1\b",
+            r"\1",
+            text,
+            flags=re.IGNORECASE,
+        )
+    # 5. Match the last interregnum edit marker (including post-question "? no," and expanded voice terms)
     matches = list(
         re.finditer(
-            r"\b(?:wait[,\.\?!\s]+no|no[,\.\?!\s]+wait|actually|sorry|i\s+meant?|rather)\b[,\.\?!\s]+",
+            r"(?:\?\s*\bno\b|\b(?:wait[,\.\?!\s]+no|no[,\.\?!\s]+wait|scratch\s+that|make\s+that|make\s+it|"
+            r"let\s+me\s+start\s+over|correction|my\s+bad|oops|actually|sorry|i\s+meant?|rather)\b)[,\.\?!\s]+",
             text,
             flags=re.IGNORECASE,
         )
     )
     if matches:
         corrected_tail = text[matches[-1].end() :].strip()
-        if corrected_tail:
+        if corrected_tail and not _NON_CONTENT_TAIL_RE.match(corrected_tail):
             # Preserve intent cue from prefix before the first edit marker if tail lacks it
             if not re.search(r"\b(refill|renew|take|dose|dosage|status|check)\b", corrected_tail, re.I):
                 prefix = text[: matches[0].start()]

@@ -351,6 +351,35 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(dec2.drug_name, "hydroxyzine")
         store.flush_audit_logs()
 
+    def test_disfluency_cleaning_upgrades(self):
+        from rxvoice.safety_gate import clean_disfluencies
+
+        # 1. Polite "sorry" idioms must NOT wipe out the real medication
+        polite = clean_disfluencies("Can you refill my apixaban, sorry to bother you.")
+        self.assertIn("apixaban", polite.lower())
+        self.assertIn("refill", polite.lower())
+
+        # 2. Partial-word cutoffs stripped; hyphenated drug names & Rx IDs preserved
+        frag = clean_disfluencies("Refill my hydro- hydroxyzine and amoxicillin-clavulanate RX-4092.")
+        self.assertNotIn("hydro-", frag.lower())
+        self.assertIn("hydroxyzine", frag.lower())
+        self.assertIn("amoxicillin-clavulanate", frag.lower())
+        self.assertIn("RX-4092", frag)
+
+        # 3. Rough-copy 1-3 word repetitions collapsed; digits preserved
+        rep = clean_disfluencies("I need I need to to refill my apixaban, my apixaban 5 5 5.")
+        self.assertEqual(rep.lower().count("i need"), 1)
+        self.assertEqual(rep.lower().count("apixaban"), 1)
+        self.assertIn("5 5 5", rep)
+
+        # 4. Expanded edit markers & post-question "? no,"
+        self.assertIn("hydroxyzine", clean_disfluencies("Refill hydralazine? no, hydroxyzine 25 mg.").lower())
+        self.assertNotIn("hydralazine", clean_disfluencies("Refill hydralazine? no, hydroxyzine 25 mg.").lower())
+        self.assertIn("atorvastatin", clean_disfluencies("Refill apixaban, scratch that, check atorvastatin.").lower())
+        self.assertNotIn("apixaban", clean_disfluencies("Refill apixaban, scratch that, check atorvastatin.").lower())
+        self.assertIn("prednisone", clean_disfluencies("Refill prednisolone, my bad, prednisone.").lower())
+        self.assertNotIn("prednisolone", clean_disfluencies("Refill prednisolone, my bad, prednisone.").lower())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
