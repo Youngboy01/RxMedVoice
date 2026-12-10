@@ -61,7 +61,7 @@ flowchart TD
 5. **Clinical Normalization & Layer 4 Round-Trip Verification (`normalizer.py` + `gradium_bridge.py`):**
    - `ClinicalNormalizer` expands clinical abbreviations (`PO BID`, `qHS`, `nocte`, `IVPB`, `SubQ`, `MDI`, `q<N>h`, `OD/OS/OU`, `mEq`, `IU`), dosage ratios (`875 mg/125 mg` $\rightarrow$ `875 milligrams and 125 milligrams`), decimals, dates/times, phone numbers, and comma-paces prescription IDs (`_spell_rx_id`: `"RX-6202"` $\rightarrow$ `"R X, 6, 2, 0, 2"`).
    - `speak_and_verify()` transcribes the generated `.wav` back through Gradium STT and verifies critical tokens (`check_critical_tokens()`), handling digit boundaries, spoken number words (`0`–`12` $\leftrightarrow$ `zero`–`twelve`), and syllable-joined phonetic forms.
-   - Disk caching in `outputs/cache/` avoids duplicate Gradium API credit spend, and `tts_stream_wav()` supports WebSocket streaming via `client.tts_stream()` for Time-to-First-Audio (`ttfa_ms`) measurement.
+   - Disk caching in `outputs/cache/` avoids duplicate Gradium API credit spend, and `tts_stream_wav()` streams via `client.tts_stream()` with a measured **Time-to-First-Audio (TTFA) of `721.9 ms`** (`5,325.1 ms` total).
 
 ---
 
