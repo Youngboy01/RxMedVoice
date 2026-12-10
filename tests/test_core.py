@@ -380,6 +380,50 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertIn("prednisone", clean_disfluencies("Refill prednisolone, my bad, prednisone.").lower())
         self.assertNotIn("prednisolone", clean_disfluencies("Refill prednisolone, my bad, prednisone.").lower())
 
+    def test_rxclass_epc_allergy_layman_and_fda_warning(self):
+        from rxvoice.build_data import _clean_fda_warning
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import _find_conflicting_allergy, _resolve_layman_drug
+
+        # 1. Sentence-bounded openFDA warning cleanup (never mid-word truncation)
+        raw_fda = (
+            "BOXED WARNING: Premature discontinuation of any oral anticoagulant increases the risk of thrombotic events. "
+            "Spinal or epidural hematoma may occur in patients treated with apixaban."
+        )
+        cleaned = _clean_fda_warning(raw_fda)
+        self.assertTrue(cleaned.endswith("."))
+        self.assertLessEqual(len(cleaned.split()), 25)
+        self.assertNotIn("BOXED WARNING", cleaned)
+
+        # 2. Sulfa antibiotic allergy must NOT false-positive on sulfonylureas (glipizide/glyburide)
+        self.assertIsNone(_find_conflicting_allergy("Sulfa", "glipizide", {"pharm_class_epc": ["Sulfonylurea [EPC]"]}))
+        self.assertIsNone(_find_conflicting_allergy("Sulfa", "glyburide", {"pharm_class_epc": ["Sulfonylurea [EPC]"]}))
+        self.assertEqual(
+            _find_conflicting_allergy("Sulfa", "sulfamethoxazole", {"pharm_class_epc": ["Sulfonamide Antibacterial [EPC]"]}),
+            "sulfa",
+        )
+
+        # 3. EPC-driven allergy matching works for novel drugs outside hardcoded lists
+        self.assertEqual(
+            _find_conflicting_allergy("Penicillin", "dicloxacillin", {"pharm_class_epc": ["Penicillin-class Antibacterial [EPC]"]}),
+            "penicillin",
+        )
+
+        # 4. Consumer-to-EPC layman lookup works for novel drugs via pharm_class_epc
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        store.drugs_cache["rosuvastatin"] = {
+            "name": "rosuvastatin",
+            "rxcui": "301542",
+            "warnings": "Take once daily.",
+            "pharm_class_epc": ["HMG-CoA Reductase Inhibitor [EPC]"],
+        }
+        store.patients["P-103"].prescriptions.append(
+            {"rx_id": "RX-9999", "patient_id": "P-103", "drug_name": "rosuvastatin", "strength": "10 mg"}
+        )
+        self.assertEqual(_resolve_layman_drug("Refill my cholesterol pill", store.get_patient("P-103"), store), "rosuvastatin")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

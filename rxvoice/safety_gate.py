@@ -93,39 +93,49 @@ _SPOKEN_DIGITS = {
     "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
 }
 
+# Consumer-to-EPC bridge: maps patient slang to standardized FDA EPC / ATC class terms
 _LAYMAN_CLASS_HINTS = {
-    "blood thinner": ("anticoagulant", "apixaban", "warfarin"),
-    "cholesterol": ("statin", "atorvastatin"),
-    "diabetes": ("metformin",),
-    "blood sugar": ("metformin",),
-    "antibiotic": ("amoxicillin", "amoxicillin-clavulanate"),
-    "blood pressure": ("hydralazine", "lisinopril"),
-    "allergy": ("antihistamine", "hydroxyzine"),
-    "itching": ("hydroxyzine",),
-    "steroid": ("prednisone",),
+    "blood thinner": ("anticoagulant", "factor xa inhibitor", "vitamin k antagonist", "platelet aggregation inhibitor"),
+    "cholesterol": ("hmg-coa reductase inhibitor", "statin", "antilipemic"),
+    "diabetes": ("biguanide", "sulfonylurea", "insulin", "sglt2", "glp-1"),
+    "blood sugar": ("biguanide", "sulfonylurea", "insulin", "sglt2", "glp-1"),
+    "antibiotic": ("antibacterial", "penicillin", "cephalosporin", "macrolide", "fluoroquinolone"),
+    "blood pressure": ("antihypertensive", "vasodilator", "angiotensin converting enzyme inhibitor", "beta-adrenergic blocker"),
+    "allergy": ("antihistamine", "histamine-1 receptor antagonist"),
+    "itching": ("antihistamine", "histamine-1 receptor antagonist"),
+    "steroid": ("corticosteroid",),
+    "thyroid": ("thyroxine", "thyroid"),
 }
 
+# Fallback class cross-reactivity when EPC metadata is absent (excludes sulfonylureas from sulfa antibiotics)
 _ALLERGY_CLASS_REACTIVITY = {
-    "penicillin": ("amoxicillin", "ampicillin", "piperacillin"),
-    "sulfa": ("sulfamethoxazole", "sulfasalazine", "glipizide", "glyburide", "celecoxib"),
-    "nsaid": ("ibuprofen", "naproxen", "celecoxib", "celebrex", "aspirin", "meloxicam", "ketorolac"),
-    "aspirin": ("ibuprofen", "naproxen", "celecoxib", "ketorolac"),
-    "statin": ("atorvastatin", "simvastatin", "rosuvastatin", "pravastatin"),
-    "ace inhibitor": ("lisinopril", "enalapril", "ramipril"),
+    "penicillin": ("amoxicillin", "ampicillin", "piperacillin", "penicillin"),
+    "sulfa": ("sulfamethoxazole", "sulfasalazine", "sulfadiazine", "sulfonamide antibacterial"),
+    "nsaid": ("ibuprofen", "naproxen", "celecoxib", "celebrex", "meloxicam", "ketorolac", "nonsteroidal anti-inflammatory"),
+    "aspirin": ("aspirin", "salicylate"),
+    "statin": ("atorvastatin", "simvastatin", "rosuvastatin", "pravastatin", "hmg-coa reductase inhibitor"),
+    "ace inhibitor": ("lisinopril", "enalapril", "ramipril", "angiotensin converting enzyme inhibitor"),
 }
 
 
-def _find_conflicting_allergy(allergies: str, drug_name: str) -> Optional[str]:
-    """Return the conflicting allergy term if patient allergies conflict with drug_name."""
+def _find_conflicting_allergy(
+    allergies: str,
+    drug_name: str,
+    drug_meta: Optional[dict] = None,
+) -> Optional[str]:
+    """Return the conflicting allergy term via direct match, FDA EPC/RxClass match, or class fallback."""
     drug_lower = drug_name.lower()
+    epc_text = " ".join((drug_meta or {}).get("pharm_class_epc", [])).lower()
     for raw in re.split(r"[,;]+", allergies or ""):
         allergy = raw.strip().lower()
         if not allergy or allergy in ("nkda", "none", "no known drug allergies"):
             continue
         if allergy in drug_lower:
             return allergy
-        for allergy_class, reactive_drugs in _ALLERGY_CLASS_REACTIVITY.items():
-            if allergy_class in allergy and any(rd in drug_lower for rd in reactive_drugs):
+        if epc_text and allergy in epc_text:
+            return allergy
+        for allergy_class, reactive_terms in _ALLERGY_CLASS_REACTIVITY.items():
+            if allergy_class in allergy and any(rt in drug_lower or rt in epc_text for rt in reactive_terms):
                 return allergy
     return None
 
@@ -183,15 +193,17 @@ def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Opti
 
 
 def _resolve_layman_drug(text: str, ctx: PatientContext, store: PharmacyMemoryStore) -> Optional[str]:
-    """Fallback: match layman condition/class terms against the patient's active prescriptions."""
+    """Fallback: match layman condition/class terms against patient Rx EPC/RxClass metadata and warnings."""
     low = text.lower()
     for phrase, keywords in _LAYMAN_CLASS_HINTS.items():
         if phrase in low:
             matches = []
             for rx in ctx.prescriptions:
                 drug = rx["drug_name"].lower()
-                warning = store.drugs_cache.get(drug, {}).get("warnings", "").lower()
-                if any(kw in drug or kw in warning for kw in keywords):
+                meta = store.drugs_cache.get(drug, {})
+                epc_text = " ".join(meta.get("pharm_class_epc", [])).lower()
+                warning = meta.get("warnings", "").lower()
+                if any(kw in drug or kw in epc_text or kw in warning for kw in keywords):
                     matches.append(rx["drug_name"])
             if len(matches) == 1:
                 return matches[0]
@@ -445,8 +457,9 @@ def process_caller_request(
     strength = matched_rx["strength"]
     rx_code = matched_rx["rx_id"]
 
-    # Gate 3: Allergy check (direct match & class cross-reactivity)
-    matched_allergy = _find_conflicting_allergy(ctx.allergies, drug)
+    # Gate 3: Allergy check (direct match + FDA EPC/RxClass + class cross-reactivity fallback)
+    drug_meta = store.drugs_cache.get(drug.lower(), {})
+    matched_allergy = _find_conflicting_allergy(ctx.allergies, drug, drug_meta=drug_meta)
     if matched_allergy:
         return req, SafetyDecision(
             action="blocked_allergy",
