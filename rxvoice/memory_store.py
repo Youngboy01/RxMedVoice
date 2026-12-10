@@ -10,6 +10,7 @@ Implements Manthan Gupta's Voice Agent Memory architecture:
 import json
 import re
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -128,15 +129,33 @@ class PharmacyMemoryStore:
 
         return {"ok": True, "rx": dict(after)}
 
+    def _write_audit_log_sync(self, patient_id: str, rx_id: str, action: str, details: str) -> None:
+        """Execute the audit log SQLite insert on a background thread."""
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = sqlite3.connect(self.db_path)
+            conn.execute(
+                "INSERT INTO refill_audit_log (rx_id, patient_id, action, details) VALUES (?, ?, ?, ?)",
+                (rx_id, patient_id, action, details),
+            )
+            conn.commit()
+        except Exception:
+            # Background audit failures must never crash a turn.
+            pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
     def write_audit_log_async(self, patient_id: str, rx_id: str, action: str, details: str) -> None:
-        """Post-turn audit write (runs after response text/audio is prepared)."""
-        conn = sqlite3.connect(self.db_path)
-        conn.execute(
-            "INSERT INTO refill_audit_log (rx_id, patient_id, action, details) VALUES (?, ?, ?, ?)",
-            (rx_id, patient_id, action, details),
-        )
-        conn.commit()
-        conn.close()
+        """Post-turn audit write (runs off the critical path in a daemon thread)."""
+        threading.Thread(
+            target=self._write_audit_log_sync,
+            args=(patient_id, rx_id, action, details),
+            daemon=True,
+        ).start()
 
     def build_stt_keywords(self, patient_id: Optional[str] = None, max_variants: int = 500) -> List[str]:
         """Build a two-tier Gradium STT keyword list from RAM (<1 ms).

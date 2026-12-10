@@ -221,6 +221,41 @@ class TestRxVoiceCore(unittest.TestCase):
             self.assertTrue(row["L3_state_ok"], f"Failed state check: {row}")
             self.assertTrue(row["L2_concise"], f"Too verbose: {row}")
 
+    def test_judge_audit_fixes(self):
+        import sqlite3
+        import time
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import process_caller_request
+
+        # 1. mEq and IU unit expansion in ClinicalNormalizer
+        norm = ClinicalNormalizer()
+        self.assertIn("20 milliequivalents", norm.normalize("Potassium chloride 20 mEq PO QD"))
+        self.assertIn("1000 international units", norm.normalize("Vitamin D 1000 IU PO QD"))
+
+        # 2. LASA drugs outside drugs_cache (metronidazole -> metformin twin on P-103)
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, lasa_dec = process_caller_request("Can I refill my metronidazole?", "P-103", store)
+        self.assertEqual(lasa_dec.action, "lasa_disambiguate")
+
+        # 3. Generalized direct & class allergy gate
+        store.patients["P-101"].allergies = "Sulfa, Atorvastatin"
+        _, allergy_dec = process_caller_request("Please refill my atorvastatin.", "P-101", store)
+        self.assertEqual(allergy_dec.action, "blocked_allergy")
+        self.assertIn("atorvastatin", allergy_dec.response_text.lower())
+
+        # 4. Singular/plural refill grammar ("1 refill remaining") + background audit log
+        store.patients["P-101"].allergies = "NKDA"
+        _, refill_dec = process_caller_request("Please refill my apixaban RX-4092.", "P-101", store)
+        self.assertEqual(refill_dec.action, "refill_confirmed")
+        self.assertIn("1 refill remaining.", refill_dec.response_text)
+        time.sleep(0.15)
+        conn = sqlite3.connect(store.db_path)
+        audit_rows = conn.execute("SELECT rx_id, action FROM refill_audit_log WHERE rx_id = 'RX-4092'").fetchall()
+        conn.close()
+        self.assertGreaterEqual(len(audit_rows), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

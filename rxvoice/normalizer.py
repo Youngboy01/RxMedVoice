@@ -57,6 +57,8 @@ UNIT_MAP: Dict[str, str] = {
     "IU": "international units",
 }
 
+_UNIT_PATTERN = "|".join(re.escape(u) for u in sorted(UNIT_MAP, key=len, reverse=True))
+
 
 def _spell_alphanumeric(code: str) -> str:
     """Spell out alphanumeric IDs character-by-character for clear TTS."""
@@ -155,7 +157,7 @@ class ClinicalNormalizer:
 
         # 5. Expand dosage ratios: 875 mg/125 mg -> 875 milligrams and 125 milligrams
         out = re.sub(
-            r"(\d+(?:\.\d+)?)\s*(mg|mcg|mL|ml|g|L)\s*/\s*(\d+(?:\.\d+)?)\s*(mg|mcg|mL|ml|g|L)",
+            rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})",
             lambda m: (
                 f"{m.group(1)} {UNIT_MAP[m.group(2)]} and "
                 f"{m.group(3)} {UNIT_MAP[m.group(4)]}"
@@ -165,7 +167,7 @@ class ClinicalNormalizer:
 
         # 6. Expand single units: 5 mg -> 5 milligrams
         out = re.sub(
-            r"(\d+(?:\.\d+)?)\s*(mg|mcg|mL|ml|g|L)\b",
+            rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\b",
             lambda m: f"{m.group(1)} {UNIT_MAP[m.group(2)]}",
             out,
         )

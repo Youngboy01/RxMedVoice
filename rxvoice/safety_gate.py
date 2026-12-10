@@ -77,6 +77,35 @@ _LAYMAN_CLASS_HINTS = {
     "steroid": ("prednisone",),
 }
 
+_ALLERGY_CLASS_REACTIVITY = {
+    "penicillin": ("amoxicillin", "ampicillin", "piperacillin"),
+    "sulfa": ("sulfamethoxazole", "sulfasalazine", "glipizide", "glyburide", "celecoxib"),
+    "nsaid": ("ibuprofen", "naproxen", "celecoxib", "celebrex", "aspirin", "meloxicam", "ketorolac"),
+    "aspirin": ("ibuprofen", "naproxen", "celecoxib", "ketorolac"),
+    "statin": ("atorvastatin", "simvastatin", "rosuvastatin", "pravastatin"),
+    "ace inhibitor": ("lisinopril", "enalapril", "ramipril"),
+}
+
+
+def _find_conflicting_allergy(allergies: str, drug_name: str) -> Optional[str]:
+    """Return the conflicting allergy term if patient allergies conflict with drug_name."""
+    drug_lower = drug_name.lower()
+    for raw in re.split(r"[,;]+", allergies or ""):
+        allergy = raw.strip().lower()
+        if not allergy or allergy in ("nkda", "none", "no known drug allergies"):
+            continue
+        if allergy in drug_lower:
+            return allergy
+        for allergy_class, reactive_drugs in _ALLERGY_CLASS_REACTIVITY.items():
+            if allergy_class in allergy and any(rd in drug_lower for rd in reactive_drugs):
+                return allergy
+    return None
+
+
+def _refill_word(count: int) -> str:
+    """Return singular or plural refill label for a given count."""
+    return "refill" if count == 1 else "refills"
+
 
 def _normalize_spoken_rx_digits(text: str) -> str:
     """Convert spoken digit words (e.g. 'four zero nine two') and 'dash'/'hyphen'."""
@@ -210,7 +239,7 @@ def process_caller_request(
     patient_rx_ids = [rx["rx_id"] for rx in ctx.prescriptions]
     rx_id = extract_rx_id(cleaned, patient_rx_ids=patient_rx_ids)
     intent = detect_intent(cleaned)
-    known_drugs = list(store.drugs_cache.keys())
+    known_drugs = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
     best_drug, all_drugs = resolve_drugs(cleaned, known_drugs)
     if not best_drug and not rx_id:
         layman_drug = _resolve_layman_drug(cleaned, ctx, store)
@@ -287,17 +316,18 @@ def process_caller_request(
     strength = matched_rx["strength"]
     rx_code = matched_rx["rx_id"]
 
-    # Gate 3: Allergy check (e.g., Penicillin allergy vs Amoxicillin-clavulanate)
-    if "penicillin" in ctx.allergies.lower() and "amoxicillin" in drug.lower():
+    # Gate 3: Allergy check (direct match & class cross-reactivity)
+    matched_allergy = _find_conflicting_allergy(ctx.allergies, drug)
+    if matched_allergy:
         return req, SafetyDecision(
             action="blocked_allergy",
             rx_id=rx_code,
             drug_name=drug,
             response_text=(
-                f"Safety alert: your profile lists a penicillin allergy, which conflicts with {drug} {strength}. "
+                f"Safety alert: your profile lists a {matched_allergy} allergy, which conflicts with {drug} {strength}. "
                 "I cannot process this refill. Please speak with your pharmacist."
             ),
-            critical_tokens=[drug, strength, "penicillin"],
+            critical_tokens=[drug, strength, matched_allergy],
         )
 
     # Handle dosage / warning info
@@ -313,15 +343,16 @@ def process_caller_request(
 
     # Handle status check
     if intent == "status":
+        rem = matched_rx["refills_remaining"]
         return req, SafetyDecision(
             action="status_info",
             rx_id=rx_code,
             drug_name=drug,
             response_text=(
                 f"Prescription {rx_code} for {drug} {strength} is {matched_rx['status']} "
-                f"with {matched_rx['refills_remaining']} refills remaining."
+                f"with {rem} {_refill_word(rem)} remaining."
             ),
-            critical_tokens=[rx_code, drug, strength, str(matched_rx["refills_remaining"])],
+            critical_tokens=[rx_code, drug, strength, str(rem)],
         )
 
     # Gate 4: Refill commit (Two-Phase Commit)
@@ -362,13 +393,14 @@ def process_caller_request(
     # Post-turn audit log (off critical path)
     store.write_audit_log_async(patient_id, rx_code, "REFILL_CONFIRMED", f"{drug} {strength}")
 
+    rem = updated["refills_remaining"]
     return req, SafetyDecision(
         action="refill_confirmed",
         rx_id=rx_code,
         drug_name=drug,
         response_text=(
             f"Confirmed. I have refilled prescription {rx_code} for {drug} {strength}, "
-            f"{updated['sig']}. You have {updated['refills_remaining']} refills remaining."
+            f"{updated['sig']}. You have {rem} {_refill_word(rem)} remaining."
         ),
-        critical_tokens=[rx_code, drug, strength, str(updated["refills_remaining"])],
+        critical_tokens=[rx_code, drug, strength, str(rem)],
     )
