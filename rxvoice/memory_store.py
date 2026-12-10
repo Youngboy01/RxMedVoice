@@ -33,6 +33,7 @@ class PharmacyMemoryStore:
         self.db_path = self.data_dir / "pharmacy.db"
         self.patients: Dict[str, PatientContext] = {}
         self.drugs_cache: Dict[str, dict] = {}
+        self.brand_to_generic: Dict[str, str] = {}
         self.lasa_pairs: List[dict] = []
         self.lasa_index: Dict[str, List[dict]] = {}
         self.preload_ms: float = 0.0
@@ -43,6 +44,10 @@ class PharmacyMemoryStore:
         t0 = time.perf_counter()
 
         self.drugs_cache = json.loads((self.data_dir / "drugs_cache.json").read_text(encoding="utf-8"))
+        self.brand_to_generic = {}
+        for generic, meta in self.drugs_cache.items():
+            for bn in meta.get("brand_names", []):
+                self.brand_to_generic[bn.lower()] = generic.lower()
         self.lasa_pairs = json.loads((self.data_dir / "lasa_pairs.json").read_text(encoding="utf-8"))
 
         self.lasa_index = {}
@@ -181,6 +186,8 @@ class PharmacyMemoryStore:
                 drug = rx.get("drug_name", "")
                 if drug:
                     tier1_names.append(drug)
+                    for bn in self.drugs_cache.get(drug.lower(), {}).get("brand_names", []):
+                        tier1_names.append(bn)
                     for entry in self.lasa_index.get(drug.lower(), []):
                         tier1_names.append(entry["other"])
             raw_allergies = (
@@ -193,7 +200,7 @@ class PharmacyMemoryStore:
                 if allergy and allergy.lower() != "nkda":
                     tier1_names.append(allergy)
 
-        tier2_names: List[str] = list(self.drugs_cache.keys()) + [
+        tier2_names: List[str] = list(self.drugs_cache.keys()) + list(self.brand_to_generic.keys()) + [
             "ibuprofen",
             "acetaminophen",
             "aspirin",

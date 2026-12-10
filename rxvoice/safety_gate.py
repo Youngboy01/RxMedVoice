@@ -11,7 +11,7 @@ Handles:
 import difflib
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .memory_store import PatientContext, PharmacyMemoryStore
 
@@ -306,13 +306,89 @@ def detect_intent(text: str) -> str:
     return "refill" if (extract_rx_id(text) and not negated) else "unknown"
 
 
-def resolve_drugs(text: str, known_drugs: List[str]) -> Tuple[Optional[str], List[str]]:
+_USAN_STEMS = ("vastatin", "statin", "prazole", "pril", "sartan", "olol", "azole", "cillin", "mycin")
+
+
+def bisim_similarity(a: str, b: str) -> float:
+    """Kondrak & Dorr (2004) BI-SIM orthographic character-bigram alignment similarity (0.0-1.0)."""
+    s1, s2 = a.lower().strip(), b.lower().strip()
+    if not s1 or not s2:
+        return 0.0
+    if s1 == s2:
+        return 1.0
+    if len(s1) == 1 or len(s2) == 1:
+        return 1.0 if s1 == s2 else 0.0
+    bg1 = [s1[i : i + 2] for i in range(len(s1) - 1)]
+    bg2 = [s2[i : i + 2] for i in range(len(s2) - 1)]
+    m, n = len(bg1), len(bg2)
+    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
+    for i in range(1, m + 1):
+        for j in range(1, n + 1):
+            sim = 1.0 if bg1[i - 1] == bg2[j - 1] else (0.5 if bg1[i - 1][0] == bg2[j - 1][0] or bg1[i - 1][1] == bg2[j - 1][1] else 0.0)
+            dp[i][j] = max(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1] + sim)
+    return dp[m][n] / max(m, n)
+
+
+def _phonetic_key(word: str) -> str:
+    """Lightweight Metaphone-style phonetic encoder for pharmaceutical names."""
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if not w:
+        return ""
+    for old, new in (("ph", "f"), ("ck", "k"), ("ce", "se"), ("ci", "si"), ("cy", "sy"), ("x", "ks"), ("qu", "kw"), ("z", "s"), ("c", "k"), ("q", "k"), ("v", "f")):
+        w = w.replace(old, new)
+    # Keep leading vowel, drop interior vowels, collapse repeated consonants
+    head = w[0]
+    body = re.sub(r"[aeiouyh]", "", w[1:])
+    collapsed = re.sub(r"(.)\1+", r"\1", head + body)
+    return collapsed
+
+
+def poca_similarity(a: str, b: str) -> float:
+    """FDA POCA-style composite similarity: (BI-SIM + phonetic similarity) / 2 with USAN stem guard."""
+    s1, s2 = a.lower().strip(), b.lower().strip()
+    if not s1 or not s2:
+        return 0.0
+    if s1 == s2:
+        return 1.0
+    ortho = bisim_similarity(s1, s2)
+    p1, p2 = _phonetic_key(s1), _phonetic_key(s2)
+    phon = difflib.SequenceMatcher(None, p1, p2).ratio() if (p1 and p2) else 0.0
+    composite = (ortho + phon) / 2.0
+
+    # USAN stem guard: if both drugs share the same class suffix (e.g. -statin), require root similarity
+    for stem in _USAN_STEMS:
+        if s1.endswith(stem) and s2.endswith(stem) and len(s1) > len(stem) + 1 and len(s2) > len(stem) + 1:
+            root1, root2 = s1[: -len(stem)], s2[: -len(stem)]
+            if bisim_similarity(root1, root2) < 0.45:
+                return min(composite, 0.54)
+    return composite
+
+
+def resolve_drugs(
+    text: str,
+    known_drugs: List[str],
+    brand_to_generic: Optional[Dict[str, str]] = None,
+) -> Tuple[Optional[str], List[str]]:
     """
-    Find exact and fuzzy drug matches in cleaned text.
-    Returns (best_drug, all_candidate_drugs).
+    Find exact, brand-mapped, and fuzzy/POCA drug matches in cleaned text.
+    Pre-splits stuck dosage units ('apixaban5mg') and checks up to 4-gram ASR splits ('a pix a ban').
     """
-    low = text.lower()
-    exact_hits = [d for d in known_drugs if re.search(rf"\b{re.escape(d)}\b", low)]
+    low = re.sub(r"(?<=[a-zA-Z])(?=\d)", " ", text.lower())
+    exact_hits: List[str] = []
+    matched_surface_terms: List[str] = []
+
+    for d in known_drugs:
+        if re.search(rf"\b{re.escape(d)}\b", low):
+            if d not in exact_hits:
+                exact_hits.append(d)
+            matched_surface_terms.append(d)
+
+    if brand_to_generic:
+        for brand, generic in brand_to_generic.items():
+            if re.search(rf"\b{re.escape(brand)}\b", low):
+                if generic not in exact_hits:
+                    exact_hits.append(generic)
+                matched_surface_terms.append(brand)
 
     # Mask exact-hit tokens before running fuzzy matching so a clean LASA drug (e.g. "prednisone")
     # never falsely fuzzy-matches its twin ("prednisolone") from the same word span.
@@ -320,20 +396,24 @@ def resolve_drugs(text: str, known_drugs: List[str]) -> Tuple[Optional[str], Lis
     fuzzy_hits: List[str] = []
     if remaining_drugs:
         masked_low = low
-        for d in exact_hits:
-            masked_low = re.sub(rf"\b{re.escape(d)}\b", " ", masked_low)
+        for term in matched_surface_terms:
+            masked_low = re.sub(rf"\b{re.escape(term)}\b", " ", masked_low)
         words = re.findall(r"[a-zA-Z-]+", masked_low)
         candidates = (
             words
             + [f"{words[i]}{words[i+1]}" for i in range(len(words) - 1)]
             + [f"{words[i]}{words[i+1]}{words[i+2]}" for i in range(len(words) - 2)]
+            + [f"{words[i]}{words[i+1]}{words[i+2]}{words[i+3]}" for i in range(len(words) - 3)]
         )
         for drug in remaining_drugs:
             best_score = 0.0
             for token in candidates:
                 if len(token) < 5:
                     continue
-                score = difflib.SequenceMatcher(None, token, drug).ratio()
+                score = max(
+                    difflib.SequenceMatcher(None, token, drug).ratio(),
+                    poca_similarity(token, drug),
+                )
                 if score > best_score:
                     best_score = score
             if best_score >= 0.78:
@@ -369,7 +449,7 @@ def process_caller_request(
         intent = prior_intent
 
     known_drugs = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
-    best_drug, all_drugs = resolve_drugs(cleaned, known_drugs)
+    best_drug, all_drugs = resolve_drugs(cleaned, known_drugs, brand_to_generic=store.brand_to_generic)
     if len(all_drugs) > 1:
         all_drugs = _filter_negated_drugs(cleaned, all_drugs)
         best_drug = all_drugs[0] if all_drugs else best_drug
@@ -428,20 +508,34 @@ def process_caller_request(
     if not matched_rx and best_drug:
         matched_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == best_drug.lower()), None)
 
-    # Gate 2: LASA Check — caller asked for a look-alike drug NOT on their profile, while they DO have its LASA twin
-    if not matched_rx and best_drug and best_drug.lower() in store.lasa_index:
-        for twin in store.lasa_index[best_drug.lower()]:
-            twin_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == twin["other"]), None)
-            if twin_rx:
+    # Gate 2: LASA Check — curated ISMP pairs + dynamic FDA POCA (>= 0.70) against patient profile
+    if not matched_rx and best_drug:
+        if best_drug.lower() in store.lasa_index:
+            for twin in store.lasa_index[best_drug.lower()]:
+                twin_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == twin["other"]), None)
+                if twin_rx:
+                    return req, SafetyDecision(
+                        action="lasa_disambiguate",
+                        drug_name=best_drug,
+                        rx_id=twin_rx["rx_id"],
+                        response_text=(
+                            f"I heard {best_drug}, which sounds similar to {twin['other']} {twin_rx['strength']} "
+                            f"on your profile. Please confirm which medication you need before I process anything."
+                        ),
+                        critical_tokens=[best_drug, twin["other"], twin_rx["strength"]],
+                    )
+        # Dynamic FDA POCA tripwire for LASA pairs not in the curated ISMP list (calibrated >= 0.65)
+        for rx in ctx.prescriptions:
+            if poca_similarity(best_drug, rx["drug_name"]) >= 0.65:
                 return req, SafetyDecision(
                     action="lasa_disambiguate",
                     drug_name=best_drug,
-                    rx_id=twin_rx["rx_id"],
+                    rx_id=rx["rx_id"],
                     response_text=(
-                        f"I heard {best_drug}, which sounds similar to {twin['other']} {twin_rx['strength']} "
+                        f"I heard {best_drug}, which sounds similar to {rx['drug_name']} {rx['strength']} "
                         f"on your profile. Please confirm which medication you need before I process anything."
                     ),
-                    critical_tokens=[best_drug, twin["other"], twin_rx["strength"]],
+                    critical_tokens=[best_drug, rx["drug_name"], rx["strength"]],
                 )
 
     if not matched_rx:

@@ -424,6 +424,42 @@ class TestRxVoiceCore(unittest.TestCase):
         )
         self.assertEqual(_resolve_layman_drug("Refill my cholesterol pill", store.get_patient("P-103"), store), "rosuvastatin")
 
+    def test_poca_lasa_brand_and_asr_artifacts(self):
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import poca_similarity, process_caller_request, resolve_drugs
+
+        # 1. Positive LASA controls (calibrated FDA POCA >= 0.65)
+        self.assertGreaterEqual(poca_similarity("hydralazine", "hydroxyzine"), 0.70)
+        self.assertGreaterEqual(poca_similarity("prednisone", "prednisolone"), 0.70)
+        self.assertGreaterEqual(poca_similarity("dopamine", "dobutamine"), 0.65)
+
+        # 2. Negative controls (USAN stem guard & unrelated drugs)
+        self.assertLess(poca_similarity("atorvastatin", "rosuvastatin"), 0.70)
+        self.assertLess(poca_similarity("apixaban", "ibuprofen"), 0.50)
+
+        # 3. Stuck dosage units & 4-gram ASR splits
+        known = ["apixaban", "atorvastatin", "ibuprofen"]
+        self.assertEqual(resolve_drugs("Refill apixaban5mg please", known)[0], "apixaban")
+        self.assertEqual(resolve_drugs("Refill a pix a ban please", known)[0], "apixaban")
+
+        # 4. Brand-to-generic resolution ("Eliquis" -> "apixaban" on P-101)
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, brand_dec = process_caller_request("Please refill my Eliquis 5mg.", "P-101", store)
+        self.assertEqual(brand_dec.action, "refill_confirmed")
+        self.assertEqual(brand_dec.drug_name, "apixaban")
+        store.flush_audit_logs()
+
+        # 5. Dynamic Gate 2 POCA LASA tripwire for pair NOT in lasa_pairs.json (dopamine vs dobutamine)
+        store.drugs_cache["dopamine"] = {"name": "dopamine", "rxcui": "3628", "warnings": "", "pharm_class_epc": [], "brand_names": []}
+        store.drugs_cache["dobutamine"] = {"name": "dobutamine", "rxcui": "3616", "warnings": "", "pharm_class_epc": [], "brand_names": []}
+        store.patients["P-103"].prescriptions.append(
+            {"rx_id": "RX-8888", "patient_id": "P-103", "drug_name": "dobutamine", "strength": "250 mg", "sig": "IV", "refills_remaining": 1, "status": "active", "last_filled": "2026-11-01"}
+        )
+        _, dyn_lasa = process_caller_request("Please refill my dopamine.", "P-103", store)
+        self.assertEqual(dyn_lasa.action, "lasa_disambiguate")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

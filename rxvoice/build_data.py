@@ -63,66 +63,79 @@ FALLBACK_DRUGS = {
         "rxcui": "617993",
         "warnings": "Penicillin-class antibiotic. Do not take if allergic to penicillin.",
         "pharm_class_epc": ["Penicillin-class Antibacterial [EPC]", "beta-Lactamase Inhibitor [EPC]"],
+        "brand_names": ["augmentin"],
     },
     "apixaban": {
         "rxcui": "1364430",
         "warnings": "Anticoagulant. Avoid NSAIDs like ibuprofen due to bleeding risk.",
         "pharm_class_epc": ["Factor Xa Inhibitor [EPC]", "Anticoagulant"],
+        "brand_names": ["eliquis"],
     },
     "atorvastatin": {
         "rxcui": "83367",
         "warnings": "Statin lipid-lowering agent. Report unexplained muscle pain.",
         "pharm_class_epc": ["HMG-CoA Reductase Inhibitor [EPC]"],
+        "brand_names": ["lipitor"],
     },
     "metformin": {
         "rxcui": "6809",
         "warnings": "Take with meals to reduce gastrointestinal upset.",
         "pharm_class_epc": ["Biguanide [EPC]"],
+        "brand_names": ["glucophage"],
     },
     "hydralazine": {
         "rxcui": "5470",
         "warnings": "Antihypertensive vasodilator. Monitor blood pressure.",
         "pharm_class_epc": ["Arteriolar Vasodilator [EPC]", "Antihypertensive"],
+        "brand_names": ["apresoline"],
     },
     "hydroxyzine": {
         "rxcui": "5553",
         "warnings": "Antihistamine. May cause drowsiness.",
         "pharm_class_epc": ["Histamine-1 Receptor Antagonist [EPC]", "Antihistamine"],
+        "brand_names": ["atarax", "vistaril"],
     },
     "prednisone": {
         "rxcui": "8640",
         "warnings": "Corticosteroid. Take with food; do not stop abruptly.",
         "pharm_class_epc": ["Corticosteroid [EPC]"],
+        "brand_names": ["deltasone"],
     },
     "prednisolone": {
         "rxcui": "8638",
         "warnings": "Corticosteroid. Monitor blood glucose.",
         "pharm_class_epc": ["Corticosteroid [EPC]"],
+        "brand_names": ["prelone"],
     },
     "glipizide": {
         "rxcui": "4821",
         "warnings": "Sulfonylurea. Take 30 minutes before breakfast; watch for hypoglycemia.",
         "pharm_class_epc": ["Sulfonylurea [EPC]"],
+        "brand_names": ["glucotrol"],
     },
     "glyburide": {
         "rxcui": "4815",
         "warnings": "Sulfonylurea. High risk of prolonged hypoglycemia in elderly.",
         "pharm_class_epc": ["Sulfonylurea [EPC]"],
+        "brand_names": ["diabeta"],
     },
     "levothyroxine": {
         "rxcui": "10582",
         "warnings": "Take on an empty stomach 30 to 60 minutes before breakfast.",
         "pharm_class_epc": ["L-Thyroxine [EPC]"],
+        "brand_names": ["synthroid"],
     },
     "lisinopril": {
         "rxcui": "29046",
         "warnings": "ACE inhibitor. Avoid potassium supplements without physician approval.",
         "pharm_class_epc": ["Angiotensin Converting Enzyme Inhibitor [EPC]"],
+        "brand_names": ["prinivil", "zestril"],
     },
     "ibuprofen": {
         "rxcui": "5640",
         "warnings": "NSAID. Increases bleeding risk when combined with anticoagulants like apixaban.",
         "pharm_class_epc": ["Nonsteroidal Anti-inflammatory Drug [EPC]"],
+        "brand_names": ["advil", "motrin"],
     },
 }
 
@@ -171,7 +184,7 @@ def _fetch_json(url: str, timeout: int = 6):
 
 
 def fetch_drug_metadata(drug_name: str) -> dict:
-    entry = {"name": drug_name, "rxcui": None, "warnings": "", "pharm_class_epc": []}
+    entry = {"name": drug_name, "rxcui": None, "warnings": "", "pharm_class_epc": [], "brand_names": []}
     ingredients = [p.strip() for p in re.split(r"[-/]", drug_name) if p.strip()]
     in_rxcuis = []
 
@@ -211,6 +224,18 @@ def fetch_drug_metadata(drug_name: str) -> dict:
             for epc in rec.get("openfda", {}).get("pharm_class_epc", []):
                 if epc not in entry["pharm_class_epc"]:
                     entry["pharm_class_epc"].append(epc)
+            for bn in rec.get("openfda", {}).get("brand_name", []):
+                clean_bn = bn.strip().lower()
+                if (
+                    clean_bn
+                    and clean_bn != drug_name.lower()
+                    and len(clean_bn.split()) <= 2
+                    and re.fullmatch(r"[a-z][a-z\s-]{2,24}", clean_bn)
+                    and clean_bn not in entry["brand_names"]
+                ):
+                    entry["brand_names"].append(clean_bn)
+                    if len(entry["brand_names"]) >= 3:
+                        break
             warns = (
                 rec.get("patient_medication_information")
                 or rec.get("information_for_patients")
@@ -232,6 +257,9 @@ def fetch_drug_metadata(drug_name: str) -> dict:
         entry["warnings"] = "Follow prescriber instructions carefully."
     if not entry["pharm_class_epc"]:
         entry["pharm_class_epc"] = list(fb.get("pharm_class_epc", []))
+    for bn in fb.get("brand_names", []):
+        if bn not in entry["brand_names"] and len(entry["brand_names"]) < 3:
+            entry["brand_names"].append(bn)
     return entry
 
 
@@ -310,6 +338,7 @@ def build_all(fetch_live: bool = False):
                 "rxcui": fb["rxcui"],
                 "warnings": fb["warnings"],
                 "pharm_class_epc": list(fb.get("pharm_class_epc", [])),
+                "brand_names": list(fb.get("brand_names", [])),
             }
 
     (DATA_DIR / "drugs_cache.json").write_text(json.dumps(drugs_cache, indent=2), encoding="utf-8")
