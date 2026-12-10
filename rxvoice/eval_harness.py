@@ -105,8 +105,11 @@ def run_ab_passage_benchmark(bridge: GradiumBridge, passages: List[dict]) -> Lis
     results = []
     for p in passages:
         raw_text = p["text"]
-        # Critical tokens heuristic: numbers and key clinical abbreviations/drugs
-        tokens = ["875", "125", "500", "20"] if "875" in raw_text else ["apixaban", "400", "2026"]
+        # Critical tokens: check clinical shorthand expansions, not just bare digits
+        if "875" in raw_text:
+            tokens = ["amoxicillin", "875", "125", "by mouth", "twice daily", "extended release", "bedtime", "no known drug allergies"]
+        else:
+            tokens = ["apixaban", "5", "ibuprofen", "400", "december", "2026", "415"]
 
         # Baseline: raw text -> TTS -> STT
         raw_wav, raw_tts_ms = bridge.tts_wav(raw_text)

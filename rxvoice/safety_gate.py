@@ -50,7 +50,9 @@ def clean_disfluencies(transcript: str) -> str:
         corrected_tail = correction_match.group(1).strip()
         # Preserve intent cue from start if tail lacks it
         if not re.search(r"\b(refill|renew|take|dose|dosage|status)\b", corrected_tail, re.I):
-            prefix_intent = re.match(r"^(.*?\b(?:refill|renew|need|check|about)\b)", text, re.I)
+            prefix_intent = re.match(r"^(.*?\b(?:refill|renew|check|about)\b)", text, re.I) or re.match(
+                r"^(.*?\bneed\b)", text, re.I
+            )
             if prefix_intent:
                 text = f"{prefix_intent.group(1)} {corrected_tail}"
             else:
@@ -172,6 +174,8 @@ def _resolve_layman_drug(text: str, ctx: PatientContext, store: PharmacyMemorySt
 
 def detect_intent(text: str) -> str:
     low = text.lower()
+    if re.search(r"\b(?:don'?t|do\s+not|never\s*mind|cancel|stop)\b", low):
+        return "cancel"
     if any(w in low for w in ("refill", "renew", "out of", "run out", "more of")):
         return "refill"
     if any(w in low for w in ("how many", "how should", "take", "dosage", "dose", "warning", "interaction", "ibuprofen")):
@@ -224,6 +228,7 @@ def process_caller_request(
     raw_transcript: str,
     patient_id: str,
     store: PharmacyMemoryStore,
+    prior_intent: Optional[str] = None,
 ) -> Tuple[ExtractedRequest, SafetyDecision]:
     """Run deterministic perception cleanup, memory lookup, safety gates, and state commit."""
     ctx: Optional[PatientContext] = store.get_patient(patient_id)
@@ -239,6 +244,9 @@ def process_caller_request(
     patient_rx_ids = [rx["rx_id"] for rx in ctx.prescriptions]
     rx_id = extract_rx_id(cleaned, patient_rx_ids=patient_rx_ids)
     intent = detect_intent(cleaned)
+    if intent == "unknown" and prior_intent:
+        intent = prior_intent
+
     known_drugs = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
     best_drug, all_drugs = resolve_drugs(cleaned, known_drugs)
     if not best_drug and not rx_id:
@@ -254,6 +262,15 @@ def process_caller_request(
         drug_name=best_drug,
         ambiguous_drugs=all_drugs,
     )
+
+    if intent == "cancel":
+        return req, SafetyDecision(
+            action="cancelled",
+            rx_id=rx_id,
+            drug_name=best_drug,
+            response_text="Understood, I have not processed any refill. Let me know if you need anything else.",
+            critical_tokens=[],
+        )
 
     # Gate 1: Multiple conflicting drugs mentioned (LASA confusion or ambiguous refill)
     if len(all_drugs) > 1:
@@ -353,6 +370,18 @@ def process_caller_request(
                 f"with {rem} {_refill_word(rem)} remaining."
             ),
             critical_tokens=[rx_code, drug, strength, str(rem)],
+        )
+
+    if intent != "refill":
+        return req, SafetyDecision(
+            action="clarify_intent",
+            rx_id=rx_code,
+            drug_name=drug,
+            response_text=(
+                f"I found prescription {rx_code} for {drug} {strength}. "
+                "Would you like to refill it, check its status, or hear dosage instructions?"
+            ),
+            critical_tokens=[rx_code, drug, strength],
         )
 
     # Gate 4: Refill commit (Two-Phase Commit)

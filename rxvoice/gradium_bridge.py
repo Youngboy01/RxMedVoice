@@ -13,6 +13,7 @@ import hashlib
 import io
 import os
 import re
+import struct
 import time
 import wave
 from dataclasses import dataclass
@@ -45,6 +46,18 @@ def wav_duration_seconds(wav_bytes: bytes) -> float:
             return frames / float(rate) if rate else 0.0
     except Exception:
         return 0.0
+
+
+def _patch_wav_header(wav_bytes: bytes) -> bytes:
+    """Fix placeholder 0x7FFFFFFF/0xFFFFFFFF RIFF & data chunk sizes in streamed WAVs."""
+    if len(wav_bytes) >= 44 and wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE":
+        data_pos = wav_bytes.find(b"data", 12)
+        if data_pos != -1 and data_pos + 8 <= len(wav_bytes):
+            buf = bytearray(wav_bytes)
+            buf[4:8] = struct.pack("<I", len(wav_bytes) - 8)
+            buf[data_pos + 4 : data_pos + 8] = struct.pack("<I", len(wav_bytes) - (data_pos + 8))
+            return bytes(buf)
+    return wav_bytes
 
 
 def extract_wav_pcm(wav_bytes: bytes, target_rate: int = 24000) -> Tuple[bytes, int]:
@@ -292,7 +305,7 @@ class GradiumBridge:
                 ttfa_ms = (time.perf_counter() - t0) * 1000.0
             chunks.append(chunk)
         total_ms = (time.perf_counter() - t0) * 1000.0
-        return b"".join(chunks), (ttfa_ms or total_ms), total_ms
+        return _patch_wav_header(b"".join(chunks)), (ttfa_ms or total_ms), total_ms
 
     def tts_stream_wav(
         self,
@@ -305,7 +318,7 @@ class GradiumBridge:
         cache_key = hashlib.sha256(f"stream|{vid}|{padding_bonus}|{text}".encode("utf-8")).hexdigest()[:16]
         cache_path = self.cache_dir / f"tts_stream_{cache_key}.wav"
         if cache_path.exists():
-            return cache_path.read_bytes(), 0.0, 0.0
+            return _patch_wav_header(cache_path.read_bytes()), 0.0, 0.0
 
         coro = self._tts_stream_async(text, vid, padding_bonus=padding_bonus)
         try:

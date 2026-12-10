@@ -256,6 +256,63 @@ class TestRxVoiceCore(unittest.TestCase):
         conn.close()
         self.assertGreaterEqual(len(audit_rows), 1)
 
+    def test_critical_judge_fixes(self):
+        import io
+        import struct
+        import time
+        import wave
+        from rxvoice.gradium_bridge import _patch_wav_header, wav_duration_seconds
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import process_caller_request
+
+        time.sleep(0.15)
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        before_refills = next(
+            rx["refills_remaining"] for rx in store.get_patient("P-101").prescriptions if rx["rx_id"] == "RX-4092"
+        )
+
+        # 1. Negation / cancel must NOT refill
+        _, cancel_dec = process_caller_request("Don't refill my apixaban", "P-101", store)
+        self.assertEqual(cancel_dec.action, "cancelled")
+
+        # 2. Ambiguous / unknown intent must NOT auto-refill
+        _, clarify_dec = process_caller_request("I am calling about my apixaban", "P-101", store)
+        self.assertEqual(clarify_dec.action, "clarify_intent")
+
+        after_refills = next(
+            rx["refills_remaining"] for rx in store.get_patient("P-101").prescriptions if rx["rx_id"] == "RX-4092"
+        )
+        self.assertEqual(after_refills, before_refills)
+
+        # 3. Real multi-turn LASA: Turn 1 preserves intent="refill", Turn 2 consumes prior_intent
+        r1, d1 = process_caller_request("Can you refill my prednisolone 10 mg?", "P-103", store)
+        self.assertEqual(r1.intent, "refill")
+        self.assertEqual(d1.action, "lasa_disambiguate")
+        _, d2 = process_caller_request("Sorry, I meant prednisone 10 mg.", "P-103", store, prior_intent=r1.intent)
+        self.assertEqual(d2.action, "refill_confirmed")
+
+        # 4. Streaming WAV header patching (0xFFFFFFFF placeholder -> exact duration)
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x00\x00" * 24000)  # 1.0s
+        broken = bytearray(buf.getvalue())
+        broken[4:8] = struct.pack("<I", 0xFFFFFFFF)
+        data_pos = bytes(broken).find(b"data", 12)
+        broken[data_pos + 4 : data_pos + 8] = struct.pack("<I", 0xFFFFFFFF)
+        patched = _patch_wav_header(bytes(broken))
+        self.assertAlmostEqual(wav_duration_seconds(patched), 1.0, places=2)
+
+        stream_smoke = Path(__file__).resolve().parent.parent / "outputs" / "cache" / "stream_smoke" / "stream_test.wav"
+        if stream_smoke.exists():
+            dur = wav_duration_seconds(_patch_wav_header(stream_smoke.read_bytes()))
+            self.assertGreater(dur, 5.0)
+            self.assertLess(dur, 15.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
