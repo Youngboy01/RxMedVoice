@@ -113,6 +113,7 @@ def run_ab_passage_benchmark(bridge: GradiumBridge, passages: List[dict]) -> Lis
 
         # Baseline: raw text -> TTS -> STT
         raw_wav, raw_tts_ms = bridge.tts_wav(raw_text)
+        raw_session_id = getattr(bridge, "last_session_id", None)
         raw_rt, _ = bridge.stt_wav(raw_wav)
         raw_ok, raw_missing = check_critical_tokens(raw_rt, tokens)
 
@@ -120,6 +121,7 @@ def run_ab_passage_benchmark(bridge: GradiumBridge, passages: List[dict]) -> Lis
         rx_res = bridge.speak_and_verify(raw_text, critical_tokens=tokens)
         results.append({
             "id": p["id"],
+            "raw_session_id": raw_session_id,
             "raw_passed": raw_ok,
             "raw_missing": raw_missing,
             "rxvoice_passed": rx_res.layer4_passed,

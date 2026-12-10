@@ -139,6 +139,7 @@ class GradiumBridge:
         self.api_key = api_key or os.environ.get("GRADIUM_API_KEY", "")
         self.language = language
         self._voice_cache = {}
+        self.last_session_id: Optional[str] = None
         self.normalizer = ClinicalNormalizer()
         self.cache_dir = cache_dir or (Path(__file__).resolve().parent.parent / "outputs" / "cache")
         self.cache_dir.mkdir(parents=True, exist_ok=True)
@@ -190,6 +191,7 @@ class GradiumBridge:
         )
         resp.raise_for_status()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.last_session_id = resp.headers.get("X-Gradium-Session-Id")
         cache_path.write_bytes(resp.content)
         return resp.content, elapsed_ms
 
