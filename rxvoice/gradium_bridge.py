@@ -23,6 +23,7 @@ from typing import List, Optional, Tuple
 import requests
 
 from .normalizer import ClinicalNormalizer
+from .safety_gate import _phonetic_key
 
 API_BASE = "https://api.gradium.ai/api"
 
@@ -84,14 +85,83 @@ _NUM_WORDS = {
     "10": "ten", "11": "eleven", "12": "twelve",
 }
 
+_SPOKEN_SINGLE_DIGITS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3",
+    "four": "4", "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
+_SPOKEN_DIGIT_WORD_RE = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+_SPOKEN_DIGIT_STRICT_RE = r"(?:zero|one|two|three|four|five|six|seven|eight|nine)"
+
+_CACHED_LEXICON: Optional[dict] = None
+
+
+def _get_phonetic_lexicon() -> dict:
+    global _CACHED_LEXICON
+    if _CACHED_LEXICON is None:
+        _CACHED_LEXICON = ClinicalNormalizer().phonetic_lexicon
+    return _CACHED_LEXICON
+
+
+def _matches_fuzzy_or_phonetic(
+    targets: List[str],
+    joined_candidates: List[str],
+    candidate_pkeys: set,
+) -> bool:
+    for tgt in targets:
+        if not tgt:
+            continue
+        pk = _phonetic_key(tgt)
+        if len(pk) >= 4 and pk in candidate_pkeys:
+            return True
+        if any(
+            difflib.SequenceMatcher(None, w, tgt).ratio() >= 0.72
+            for w in joined_candidates
+        ):
+            return True
+    return False
+
 
 def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tuple[bool, List[str]]:
     """Verify every critical token (drug name, digits, strength) survived TTS -> STT."""
     if not critical_tokens:
         return True, []
     low = roundtrip_text.lower()
-    # Normalize spaced digits in STT output (e.g. "4 0 9 2" -> "4092")
-    compact = re.sub(r"(?<=\d)\s+(?=\d)", "", low)
+
+    # (a) Convert consecutive spoken single-digit words -> digit strings
+    # e.g. "four, zero, nine, two" -> "4092", "zero point one two five" -> "0 point 125"
+    spoken_digits = re.sub(
+        rf"\b({_SPOKEN_DIGIT_WORD_RE}(?:[\s,-]+{_SPOKEN_DIGIT_WORD_RE})+)\b",
+        lambda m: "".join(_SPOKEN_SINGLE_DIGITS[w] for w in re.findall(r"[a-z]+", m.group(1))),
+        low,
+    )
+    spoken_digits = re.sub(
+        rf"\b({_SPOKEN_DIGIT_STRICT_RE})\b",
+        lambda m: _SPOKEN_SINGLE_DIGITS[m.group(1)],
+        spoken_digits,
+    )
+
+    # (b) Collapse ONLY single-digit runs separated by [\s,-]+ (never merges multi-digit "12, 2026")
+    compact = re.sub(
+        r"(?<!\d)(\d(?:[\s,-]+\d)+)(?!\d)",
+        lambda m: re.sub(r"[\s,-]+", "", m.group(1)),
+        spoken_digits,
+    )
+    # Also keep a space-only collapsed view so comma-grouped phone numbers ("4 1 5, 5 5 5, 0 1 4 2")
+    # preserve their area-code boundary ("415, 555, 0142")
+    compact_space = re.sub(
+        r"(?<!\d)(\d(?:\s+\d)+)(?!\d)",
+        lambda m: re.sub(r"\s+", "", m.group(1)),
+        spoken_digits,
+    )
+
+    words = re.findall(r"[a-zA-Z]+", low)
+    joined_candidates = list(words)
+    for n in (2, 3, 4, 5):
+        for i in range(len(words) - n + 1):
+            joined_candidates.append("".join(words[i : i + n]))
+    candidate_pkeys = {_phonetic_key(w) for w in joined_candidates if len(w) >= 3}
+    lexicon = _get_phonetic_lexicon()
+
     missing = []
     for tok in critical_tokens:
         t = tok.lower().strip()
@@ -102,6 +172,7 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
         if digit_groups:
             all_digits_ok = all(
                 re.search(rf"(?<!\d){re.escape(d)}(?!\d)", compact)
+                or re.search(rf"(?<!\d){re.escape(d)}(?!\d)", compact_space)
                 or (d in _NUM_WORDS and re.search(rf"\b{_NUM_WORDS[d]}\b", low))
                 for d in digit_groups
             )
@@ -111,25 +182,52 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
             continue
         if t in low or t in compact:
             continue
-        # Fuzzy check for drug names (single word or syllable-joined n-grams like "uh pik suh ban")
-        words = re.findall(r"[a-zA-Z]+", low)
-        joined_candidates = list(words)
-        for n in (2, 3, 4):
-            for i in range(len(words) - n + 1):
-                joined_candidates.append("".join(words[i : i + n]))
-        first_word = re.findall(r"[a-zA-Z]+", t)
-        if first_word:
-            target = first_word[0]
-            targets = [target]
-            phonetic = ClinicalNormalizer().phonetic_lexicon.get(target)
-            if phonetic:
-                targets.append(re.sub(r"[^a-z]", "", phonetic.lower()))
-            if any(
-                difflib.SequenceMatcher(None, w, tgt).ratio() >= 0.72
-                for w in joined_candidates
-                for tgt in targets
+
+        # (c) Multi-word non-numeric tokens (e.g. "no known drug allergies", "by mouth"):
+        # require ALL significant words (len >= 2) to match or fuzzy-match >= 0.80 individually
+        space_parts = re.findall(r"[a-z]+", t)
+        if " " in t and len(space_parts) >= 2:
+            sig_words = [w for w in space_parts if len(w) >= 2] or space_parts
+            if all(
+                any(
+                    w == sw or difflib.SequenceMatcher(None, w, sw).ratio() >= 0.80
+                    for w in words
+                )
+                for sw in sig_words
             ):
                 continue
+            missing.append(tok)
+            continue
+
+        # (d) Single-word or hyphenated drug names: full lexicon lookup + per-part verification
+        full_clean = re.sub(r"[^a-z]", "", t)
+        full_targets = [full_clean] if full_clean else []
+        full_phonetic = lexicon.get(t)
+        if full_phonetic:
+            full_targets.append(re.sub(r"[^a-z]", "", full_phonetic.lower()))
+
+        if full_targets and _matches_fuzzy_or_phonetic(full_targets, joined_candidates, candidate_pkeys):
+            continue
+
+        if "-" in t:
+            hyphen_parts = [re.sub(r"[^a-z]", "", p) for p in re.split(r"-+", t)]
+            hyphen_parts = [p for p in hyphen_parts if p]
+            phonetic_groups = full_phonetic.lower().split() if full_phonetic else []
+            if hyphen_parts:
+                all_parts_ok = True
+                for idx, part in enumerate(hyphen_parts):
+                    part_targets = [part]
+                    part_lex = lexicon.get(part)
+                    if part_lex:
+                        part_targets.append(re.sub(r"[^a-z]", "", part_lex.lower()))
+                    if len(phonetic_groups) == len(hyphen_parts):
+                        part_targets.append(re.sub(r"[^a-z]", "", phonetic_groups[idx]))
+                    if not _matches_fuzzy_or_phonetic(part_targets, joined_candidates, candidate_pkeys):
+                        all_parts_ok = False
+                        break
+                if all_parts_ok:
+                    continue
+
         missing.append(tok)
     return len(missing) == 0, missing
 
@@ -345,23 +443,57 @@ class GradiumBridge:
     ) -> SynthesisResult:
         """
         Normalize text -> synthesize with Gradium TTS -> verify with Gradium STT.
-        If critical tokens are mangled, automatically retry once with phonetic respelling
-        and positive padding_bonus.
+        If critical tokens are mangled, automatically retry once with targeted phonetic
+        respelling (for missed lexicon drugs) or slower pacing (for missed numbers/IDs),
+        keeping Pass 1 audio if the retry does not improve verification.
         """
+        tokens = critical_tokens or []
+        kw_list: List[str] = []
+        seen_kw = set()
+        for t in tokens:
+            if re.search(r"\d", t):
+                continue
+            for word in re.findall(r"[a-zA-Z]{4,}", t):
+                for variant in (word.lower(), word.capitalize()):
+                    if variant not in seen_kw:
+                        seen_kw.add(variant)
+                        kw_list.append(variant)
+        verify_keywords = kw_list[:500] or None
+
         spoken = self.normalizer.normalize(raw_text, use_phonetics=False)
         wav_bytes, tts_ms = self.tts_wav(spoken, voice_id=voice_id)
-        rt_text, _ = self.stt_wav(wav_bytes)
-        passed, _ = check_critical_tokens(rt_text, critical_tokens or [])
-        retried = False
+        rt_text, _ = self.stt_wav(wav_bytes, keywords=verify_keywords)
+        passed, missing = check_critical_tokens(rt_text, tokens)
+        retried_with_phonetics = False
 
         if not passed:
-            retried = True
-            spoken_phonetic = self.normalizer.normalize(raw_text, use_phonetics=True)
-            wav_bytes, tts_ms_retry = self.tts_wav(spoken_phonetic, voice_id=voice_id, padding_bonus=1.0)
+            missing_drugs = [
+                m for m in missing
+                if not re.search(r"\d", m) and m.lower() in self.normalizer.phonetic_lexicon
+            ]
+            if missing_drugs:
+                retry_spoken = self.normalizer.normalize(
+                    raw_text, use_phonetics=True, phonetic_targets=missing_drugs
+                )
+                retry_padding = 0.6
+            else:
+                retry_spoken = spoken
+                retry_padding = 0.8
+
+            retry_wav, tts_ms_retry = self.tts_wav(
+                retry_spoken, voice_id=voice_id, padding_bonus=retry_padding
+            )
             tts_ms += tts_ms_retry
-            spoken = spoken_phonetic
-            rt_text, _ = self.stt_wav(wav_bytes)
-            passed, _ = check_critical_tokens(rt_text, critical_tokens or [])
+            retry_rt_text, _ = self.stt_wav(retry_wav, keywords=verify_keywords)
+            passed_retry, missing_retry = check_critical_tokens(retry_rt_text, tokens)
+
+            # No-downgrade guard: only replace Pass 1 audio if retry passes or reduces missing tokens
+            if passed_retry or len(missing_retry) < len(missing):
+                wav_bytes = retry_wav
+                spoken = retry_spoken
+                rt_text = retry_rt_text
+                passed = passed_retry
+                retried_with_phonetics = bool(missing_drugs)
 
         if out_path:
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -373,6 +505,6 @@ class GradiumBridge:
             tts_ms=tts_ms,
             roundtrip_transcript=rt_text,
             layer4_passed=passed,
-            retried_with_phonetics=retried,
+            retried_with_phonetics=retried_with_phonetics,
             duration_sec=wav_duration_seconds(wav_bytes),
         )

@@ -42,6 +42,23 @@ _NON_CONTENT_TAIL_RE = re.compile(
     r"^(?:to\s+bother(?:\s+you)?|about\s+that|please|thanks|thank\s+you)[\.\?!\s]*$",
     flags=re.IGNORECASE,
 )
+_EDIT_MARKER_RE = re.compile(
+    r"(?:\?\s*\bno\b"
+    r"|\b(?:wait[,\.\?!\s]+no|no[,\.\?!\s]+wait|scratch\s+that|make\s+that|make\s+it|"
+    r"let\s+me\s+start\s+over|correction|my\s+bad|oops|i\s+meant?)\b"
+    r"|[,;.?!—–-]\s*\b(?:actually|sorry)\b)"
+    r"(?=[,\.\?!;—–\-\s]+)",
+    flags=re.IGNORECASE,
+)
+_PREFIX_NEG_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|didn'?t|not|never|cancel|stop|hold)\b",
+    flags=re.IGNORECASE,
+)
+
+_SPOKEN_DIGITS = {
+    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+}
 
 
 def clean_disfluencies(transcript: str) -> str:
@@ -50,35 +67,39 @@ def clean_disfluencies(transcript: str) -> str:
     # 1. Remove polite idioms so "sorry to bother you" never triggers a self-repair wipe
     text = _POLITE_IDIOM_RE.sub(" ", text)
     # 2. Remove filler words
-    text = re.sub(r"\b(um+|uh+|er+|ah+|like,)\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(um+|uh+|er+|ah+)\b", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\blike,\s*", "", text, flags=re.IGNORECASE)
     # 3. Strip hyphenated partial-word cutoffs (e.g. "hydro- hydroxyzine" -> "hydroxyzine")
     text = re.sub(r"\b[a-zA-Z]{1,6}-\s+(?=[a-zA-Z])", "", text)
-    # 4. Collapse 1-to-3 word alphabetic rough-copy repetitions (skipping digits/IDs)
+
+    # 4. Collapse 1-to-3 word alphabetic rough-copy repetitions (skipping digits/IDs and spoken digits)
+    def _collapse_non_digit_rep(m: re.Match) -> str:
+        phrase = m.group(1)
+        if any(tok.lower() in _SPOKEN_DIGITS for tok in phrase.split()):
+            return m.group(0)
+        return phrase
+
     for _ in range(2):
         text = re.sub(
             r"\b([a-zA-Z]+(?:\s+[a-zA-Z]+){0,2})[\s,-]+\1\b",
-            r"\1",
+            _collapse_non_digit_rep,
             text,
             flags=re.IGNORECASE,
         )
-    # 5. Match the last interregnum edit marker (including post-question "? no," and expanded voice terms)
-    matches = list(
-        re.finditer(
-            r"(?:\?\s*\bno\b|\b(?:wait[,\.\?!\s]+no|no[,\.\?!\s]+wait|scratch\s+that|make\s+that|make\s+it|"
-            r"let\s+me\s+start\s+over|correction|my\s+bad|oops|actually|sorry|i\s+meant?|rather)\b)[,\.\?!\s]+",
-            text,
-            flags=re.IGNORECASE,
-        )
-    )
+    # 5. Match the last interregnum edit marker (including post-question "? no," and punctuation-gated actually/sorry)
+    matches = list(_EDIT_MARKER_RE.finditer(text))
     if matches:
-        corrected_tail = text[matches[-1].end() :].strip()
+        corrected_tail = re.sub(r"^[,\.\?!;—–\-\s]+", "", text[matches[-1].end() :]).strip()
         if corrected_tail and not _NON_CONTENT_TAIL_RE.match(corrected_tail):
-            # Preserve intent cue from prefix before the first edit marker if tail lacks it
+            # Preserve intent cue from prefix before the first edit marker if tail lacks it and prefix is not negated
             if not re.search(r"\b(refill|renew|take|dose|dosage|status|check)\b", corrected_tail, re.I):
                 prefix = text[: matches[0].start()]
-                prefix_intent = re.match(r"^(.*?\b(?:refill|renew|check|status|about)\b)", prefix, re.I) or re.match(
-                    r"^(.*?\bneed\b)", prefix, re.I
-                )
+                if not _PREFIX_NEG_RE.search(prefix):
+                    prefix_intent = re.match(r"^(.*?\b(?:refill|renew|check|status|about)\b)", prefix, re.I) or re.match(
+                        r"^(.*?\bneed\b)", prefix, re.I
+                    )
+                else:
+                    prefix_intent = None
                 if prefix_intent:
                     text = f"{prefix_intent.group(1)} {corrected_tail}"
                 else:
@@ -86,12 +107,6 @@ def clean_disfluencies(transcript: str) -> str:
             else:
                 text = corrected_tail
     return re.sub(r"\s+", " ", text).strip()
-
-
-_SPOKEN_DIGITS = {
-    "zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
-    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
-}
 
 # Consumer-to-EPC bridge: maps patient slang to standardized FDA EPC / ATC class terms
 _LAYMAN_CLASS_HINTS = {
@@ -242,15 +257,25 @@ def _clause_has_negation(clause: str) -> bool:
     return bool(re.search(r"\b(?:don'?t|do\s+not|not|no|never|won'?t|can'?t|cannot|hold\s+off)\b", masked))
 
 
-def _filter_negated_drugs(text: str, all_drugs: List[str]) -> List[str]:
+def _filter_negated_drugs(
+    text: str,
+    all_drugs: List[str],
+    drugs_cache: Optional[dict] = None,
+) -> List[str]:
     """In contrastive utterances ('don't refill X, refill Y'), drop drugs appearing only in negated clauses."""
     if len(all_drugs) <= 1:
         return all_drugs
-    clauses = _split_clauses(text)
+    clauses = [
+        re.sub(r"\b([a-zA-Z]{4,})(\d+(?:\.\d+)?)", r"\1 \2", c)
+        for c in _split_clauses(text)
+    ]
     affirmed_drugs = []
     for d in all_drugs:
+        terms = [d.lower()]
+        if drugs_cache:
+            terms.extend(bn.lower() for bn in drugs_cache.get(d.lower(), {}).get("brand_names", []))
         in_affirmed = any(
-            re.search(rf"\b{re.escape(d.lower())}\b", c) and not _clause_has_negation(c)
+            not _clause_has_negation(c) and any(re.search(rf"\b{re.escape(t)}\b", c) for t in terms)
             for c in clauses
         )
         if in_affirmed:
@@ -267,15 +292,23 @@ def detect_intent(text: str) -> str:
 
     for clause in clauses:
         masked = _mask_pseudo_negations(clause)
-        has_neg = bool(re.search(r"\b(?:don'?t|do\s+not|not|no|never|won'?t|can'?t|cannot|hold\s+off)\b", masked))
+        has_neg = bool(re.search(r"\b(?:don'?t|do\s+not|not|no|never(?!\s*mind)|won'?t|can'?t|cannot|hold\s+off)\b", masked))
         is_cancel_cue = bool(re.search(r"\b(?:cancel|never\s*mind|forget\s+it)\b", masked))
         is_dosage_cue = bool(
             re.search(
-                r"\b(?:how\s+many|how\s+should|can\s+i\s+take|should\s+i|is\s+it\s+(?:safe|okay)|what\s+if|dosage|dose|warning|interaction|interact|side\s+effect|with\s+it|without\s+food|with\s+food)\b",
+                r"\b(?:how\s+many(?!\s+refills?)|how\s+should|can\s+i\s+take|should\s+i|is\s+it\s+(?:safe|okay)|what\s+if|dosage|dose|warning|interaction|interact|side\s+effect|with\s+it|without\s+food|with\s+food)\b",
                 masked,
             )
         )
-        is_status_cue = bool(re.search(r"\b(?:status|ready|when|left|check)\b", masked))
+        is_status_cue = bool(
+            re.search(
+                r"\b(?:status|ready|how\s+many\s+refills?|refills?\s+(?:left|remaining)|"
+                r"when\s+(?:is|will|can\s+i\s+pick)|"
+                r"(?:can|could|please)\s+(?:you\s+)?check\b|"
+                r"check\s+(?:on|the\s+status|my\s+refill|my\s+prescription|if|it|that))\b",
+                masked,
+            )
+        )
         is_refill_cue = bool(re.search(r"\b(?:refill|renew|out\s+of|run\s+out|more\s+of)\b", masked))
 
         if has_neg and is_cancel_cue:
@@ -293,12 +326,17 @@ def detect_intent(text: str) -> str:
         if is_cancel_cue:
             affirmed.add("cancel")
 
+    if "refill" in negated and not affirmed:
+        m_contrast = re.search(r"\b(?:rather|instead)\b[\s,]*(.+)$", text.lower())
+        if m_contrast and not _clause_has_negation(m_contrast.group(1)):
+            affirmed.add("refill")
+
     if double_neg and not (affirmed - {"refill"}):
         return "unknown"
-    if "status" in affirmed:
-        return "status"
     if "dosage_info" in affirmed:
         return "dosage_info"
+    if "status" in affirmed:
+        return "status"
     if "refill" in affirmed:
         return "refill"
     if "cancel" in affirmed or "refill" in negated:
@@ -376,23 +414,30 @@ def resolve_drugs(
     low = re.sub(r"(?<=[a-zA-Z])(?=\d)", " ", text.lower())
     exact_hits: List[str] = []
     matched_surface_terms: List[str] = []
+    remaining_text = low
+
+    if brand_to_generic:
+        for brand, generic in brand_to_generic.items():
+            if re.search(rf"\b{re.escape(brand)}\b", remaining_text):
+                if generic not in exact_hits:
+                    exact_hits.append(generic)
+                matched_surface_terms.append(brand)
+                remaining_text = re.sub(rf"\b{re.escape(brand)}\b", " ", remaining_text)
 
     for d in known_drugs:
-        if re.search(rf"\b{re.escape(d)}\b", low):
+        if brand_to_generic and d in brand_to_generic:
+            continue
+        if re.search(rf"\b{re.escape(d)}\b", remaining_text):
             if d not in exact_hits:
                 exact_hits.append(d)
             matched_surface_terms.append(d)
 
-    if brand_to_generic:
-        for brand, generic in brand_to_generic.items():
-            if re.search(rf"\b{re.escape(brand)}\b", low):
-                if generic not in exact_hits:
-                    exact_hits.append(generic)
-                matched_surface_terms.append(brand)
-
     # Mask exact-hit tokens before running fuzzy matching so a clean LASA drug (e.g. "prednisone")
     # never falsely fuzzy-matches its twin ("prednisolone") from the same word span.
-    remaining_drugs = [d for d in known_drugs if d not in exact_hits]
+    remaining_drugs = [
+        d for d in known_drugs
+        if d not in exact_hits and not (brand_to_generic and d in brand_to_generic)
+    ]
     fuzzy_hits: List[str] = []
     if remaining_drugs:
         masked_low = low
@@ -450,8 +495,8 @@ def process_caller_request(
 
     known_drugs = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
     best_drug, all_drugs = resolve_drugs(cleaned, known_drugs, brand_to_generic=store.brand_to_generic)
-    if len(all_drugs) > 1:
-        all_drugs = _filter_negated_drugs(cleaned, all_drugs)
+    if len(all_drugs) > 1 and intent != "dosage_info":
+        all_drugs = _filter_negated_drugs(cleaned, all_drugs, drugs_cache=store.drugs_cache)
         best_drug = all_drugs[0] if all_drugs else best_drug
     if not best_drug and not rx_id:
         layman_drug = _resolve_layman_drug(cleaned, ctx, store)
@@ -500,6 +545,7 @@ def process_caller_request(
             all_drugs[0],
         )
         best_drug = active_match
+        req.drug_name = best_drug
 
     # Locate matching prescription in pre-loaded patient memory
     matched_rx = None
@@ -508,7 +554,7 @@ def process_caller_request(
     if not matched_rx and best_drug:
         matched_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == best_drug.lower()), None)
 
-    # Gate 2: LASA Check — curated ISMP pairs + dynamic FDA POCA (>= 0.70) against patient profile
+    # Gate 2: LASA Check — curated ISMP pairs + dynamic FDA POCA (>= 0.65) against patient profile
     if not matched_rx and best_drug:
         if best_drug.lower() in store.lasa_index:
             for twin in store.lasa_index[best_drug.lower()]:
@@ -568,12 +614,29 @@ def process_caller_request(
 
     # Handle dosage / warning info
     if intent == "dosage_info":
-        warning = store.drugs_cache.get(drug.lower(), {}).get("warnings", "")
+        warning = drug_meta.get("warnings", "")
+        interactions = drug_meta.get("interactions", "")
+        extra_drugs = [d for d in all_drugs if d.lower() != drug.lower()]
+        asks_interaction = (
+            bool(extra_drugs)
+            or any(kw in cleaned.lower() for kw in ("with it", "together", "interact", "interaction", "combine"))
+            or bool(
+                re.search(
+                    r"\bwith\s+(?!food\b|meals?\b|water\b|breakfast\b|dinner\b|milk\b|it\b)[a-z]{3,}",
+                    cleaned.lower(),
+                )
+            )
+        )
+        guidance = warning
+        if interactions and asks_interaction:
+            already_covered = any(d.lower() in warning.lower() for d in extra_drugs)
+            if not warning or not already_covered:
+                guidance = interactions
         return req, SafetyDecision(
             action="dosage_info",
             rx_id=rx_code,
             drug_name=drug,
-            response_text=f"For {drug} {strength}, your instructions are: {matched_rx['sig']}. {warning}",
+            response_text=f"For {drug} {strength}, your instructions are: {matched_rx['sig']}. {guidance}".strip(),
             critical_tokens=[drug, strength],
         )
 

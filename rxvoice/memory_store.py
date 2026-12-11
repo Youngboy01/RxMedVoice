@@ -51,10 +51,24 @@ class PharmacyMemoryStore:
         self.lasa_pairs = json.loads((self.data_dir / "lasa_pairs.json").read_text(encoding="utf-8"))
 
         self.lasa_index = {}
+
+        def _add_lasa_edge(x: str, y: str, risk: str) -> None:
+            if not x or not y or x == y:
+                return
+            bucket = self.lasa_index.setdefault(x, [])
+            if not any(entry["other"] == y for entry in bucket):
+                bucket.append({"other": y, "risk": risk})
+
         for pair in self.lasa_pairs:
             a, b = pair["drug_a"].lower(), pair["drug_b"].lower()
-            self.lasa_index.setdefault(a, []).append({"other": b, "risk": pair["risk"]})
-            self.lasa_index.setdefault(b, []).append({"other": a, "risk": pair["risk"]})
+            risk = pair["risk"]
+            _add_lasa_edge(a, b, risk)
+            _add_lasa_edge(b, a, risk)
+            canon_a = self.brand_to_generic.get(a, a)
+            canon_b = self.brand_to_generic.get(b, b)
+            if (canon_a, canon_b) != (a, b):
+                _add_lasa_edge(canon_a, canon_b, risk)
+                _add_lasa_edge(canon_b, canon_a, risk)
 
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row

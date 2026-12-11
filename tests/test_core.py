@@ -460,6 +460,239 @@ class TestRxVoiceCore(unittest.TestCase):
         _, dyn_lasa = process_caller_request("Please refill my dopamine.", "P-103", store)
         self.assertEqual(dyn_lasa.action, "lasa_disambiguate")
 
+    def test_openfda_medlineplus_cleaning_and_interactions(self):
+        from unittest.mock import patch
+        from rxvoice.build_data import _clean_fda_warning, fetch_drug_metadata
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import process_caller_request
+
+        # 1. Strip HTML, SPL cross-refs, regulatory boilerplate, and protect clinical abbreviations
+        raw_spl = (
+            "<paragraph>17 INFORMATION FOR PATIENTS: Advise the patient to read the FDA-approved "
+            "patient labeling (Medication Guide). Avoid taking e.g. ibuprofen 400 mg. or naproxen "
+            "without talking to Dr. Smith (see Warnings and Precautions (5.1)).</paragraph>"
+        )
+        cleaned = _clean_fda_warning(raw_spl)
+        self.assertNotIn("Advise the patient", cleaned)
+        self.assertNotIn("(see Warnings", cleaned)
+        self.assertNotIn("<paragraph>", cleaned)
+        self.assertIn("e.g. ibuprofen 400 mg. or naproxen", cleaned)
+        self.assertTrue(cleaned.endswith("."))
+
+        # 2. Never slice mid-clause; use semicolon clause or return "" when no clean sentence fits
+        long_semicolon = (
+            "Monitor renal function closely before starting therapy; avoid potassium supplements "
+            "and salt substitutes while taking this medication."
+        )
+        self.assertEqual(_clean_fda_warning(long_semicolon, max_words=10), "Monitor renal function closely before starting therapy.")
+        unbreakable_long = " ".join(["word"] * 50) + "."
+        self.assertEqual(_clean_fda_warning(unbreakable_long, max_words=20), "")
+
+        # 3. Mocked live metadata fetch: MedlinePlus consumer summary + exact openFDA query + drug_interactions
+        seen_urls = []
+
+        def fake_fetch(url, timeout=6):
+            seen_urls.append(url)
+            if "rxcui.json" in url:
+                return {"idGroup": {"rxnormId": ["11124"]}}
+            if "rxclass" in url:
+                return {"rxclassDrugInfoList": {"rxclassDrugInfo": []}}
+            if "connect.medlineplus.gov" in url:
+                return {
+                    "feed": {
+                        "entry": [
+                            {"summary": {"value": "Warfarin is used to prevent blood clots from forming."}}
+                        ]
+                    }
+                }
+            if "api.fda.gov" in url:
+                return {
+                    "results": [
+                        {
+                            "openfda": {"pharm_class_epc": ["Vitamin K Antagonist [EPC]"], "brand_names": [], "brand_name": ["Coumadin"]},
+                            "spl_medguide": ["Advise the patient to read the Medication Guide. Avoid aspirin."],
+                            "drug_interactions": ["7.1 NSAIDs: Concurrent use with ibuprofen increases bleeding risk."],
+                        }
+                    ]
+                }
+            return {}
+
+        with patch("rxvoice.build_data._fetch_json", side_effect=fake_fetch):
+            meta = fetch_drug_metadata("warfarin")
+
+        self.assertEqual(meta["warnings"], "Warfarin is used to prevent blood clots from forming.")
+        self.assertEqual(meta["interactions"], "Concurrent use with ibuprofen increases bleeding risk.")
+        self.assertIn("coumadin", meta["brand_names"])
+        fda_urls = [u for u in seen_urls if "api.fda.gov" in u]
+        self.assertTrue(fda_urls and "HUMAN%20PRESCRIPTION%20DRUG" in fda_urls[0] and "sort=effective_time:desc" in fda_urls[0])
+
+        # 4. Interaction-aware dosage_info response when a second drug is mentioned
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        store.drugs_cache["apixaban"]["warnings"] = "Factor Xa anticoagulant. Watch for unusual bruising."
+        store.drugs_cache["apixaban"]["interactions"] = "Avoid NSAIDs such as ibuprofen or naproxen, which increase bleeding risk."
+        _, dos_dec = process_caller_request("How should I take my apixaban and can I take ibuprofen with it?", "P-101", store)
+        self.assertEqual(dos_dec.action, "dosage_info")
+        self.assertIn("ibuprofen", dos_dec.response_text.lower())
+        self.assertIn("bleeding risk", dos_dec.response_text.lower())
+
+    def test_audit_regression_fixes(self):
+        import io
+        import wave
+        from unittest.mock import patch
+        from rxvoice.build_data import FALLBACK_DRUGS, PHONETIC_LEXICON, _clean_fda_warning
+        from rxvoice.gradium_bridge import GradiumBridge, check_critical_tokens
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import (
+            clean_disfluencies,
+            detect_intent,
+            extract_rx_id,
+            process_caller_request,
+            resolve_drugs,
+        )
+
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+
+        # 1. "Never mind" -> cancel, and multi-turn prior_intent="refill" + "Never mind, apixaban" -> cancelled
+        self.assertEqual(detect_intent("Never mind"), "cancel")
+        before_refills = next(
+            rx["refills_remaining"] for rx in store.get_patient("P-101").prescriptions if rx["rx_id"] == "RX-4092"
+        )
+        _, nm_dec = process_caller_request("Never mind, apixaban", "P-101", store, prior_intent="refill")
+        self.assertEqual(nm_dec.action, "cancelled")
+        after_refills = next(
+            rx["refills_remaining"] for rx in store.get_patient("P-101").prescriptions if rx["rx_id"] == "RX-4092"
+        )
+        self.assertEqual(after_refills, before_refills)
+
+        # 2. Spoken Rx ID with repeated digits preserved by clean_disfluencies()
+        cleaned_rx = clean_disfluencies("Refill R X dash four four zero nine")
+        self.assertEqual(extract_rx_id(cleaned_rx), "RX-4409")
+
+        # 3. Mid-sentence "actually" retains drug; contrastive "rather" doesn't copy negated prefix
+        self.assertIn("apixaban", clean_disfluencies("Is apixaban actually safe to take with ibuprofen?").lower())
+        _, rath_dec = process_caller_request(
+            "I don't want to refill hydralazine, rather hydroxyzine 25 mg.", "P-102", store
+        )
+        self.assertEqual(rath_dec.action, "refill_confirmed")
+        self.assertEqual(rath_dec.drug_name, "hydroxyzine")
+        store.flush_audit_logs()
+
+        # 4. Status vs dosage_info / refill precedence
+        self.assertEqual(detect_intent("When should I take my levothyroxine?"), "dosage_info")
+        self.assertEqual(
+            detect_intent("My doctor told me to check my blood pressure, can I refill hydralazine?"),
+            "refill",
+        )
+
+        # 5. Brand-aware _filter_negated_drugs, dosage_info negation, and "with <out-of-formulary drug>"
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, brand_neg = process_caller_request("Don't refill Lipitor, refill Eliquis", "P-101", store)
+        self.assertEqual(brand_neg.action, "refill_confirmed")
+        self.assertEqual(brand_neg.drug_name, "apixaban")
+        store.flush_audit_logs()
+
+        _, neg_dos = process_caller_request("Can I take apixaban, or should I not take ibuprofen?", "P-101", store)
+        self.assertEqual(neg_dos.action, "dosage_info")
+        self.assertIn("bleeding risk", neg_dos.response_text.lower())
+
+        store.drugs_cache["apixaban"]["warnings"] = "Factor Xa anticoagulant. Watch for unusual bruising."
+        store.drugs_cache["apixaban"]["interactions"] = "Avoid NSAIDs such as ibuprofen or naproxen, which increase bleeding risk."
+        _, nap_dos = process_caller_request("Can I take apixaban with naproxen?", "P-101", store)
+        self.assertEqual(nap_dos.action, "dosage_info")
+        self.assertIn("naproxen", nap_dos.response_text.lower())
+
+        # 6. celecoxib & citalopram in FALLBACK_DRUGS/PHONETIC_LEXICON; no brand/generic self-collision + LASA check
+        self.assertIn("celecoxib", FALLBACK_DRUGS)
+        self.assertIn("citalopram", FALLBACK_DRUGS)
+        self.assertIn("celecoxib", PHONETIC_LEXICON)
+        self.assertIn("citalopram", PHONETIC_LEXICON)
+        known = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
+        _, cel_drugs = resolve_drugs("Please refill my Celebrex", known, brand_to_generic=store.brand_to_generic)
+        self.assertEqual(cel_drugs, ["celecoxib"])
+        store.patients["P-103"].prescriptions.append(
+            {"rx_id": "RX-7777", "patient_id": "P-103", "drug_name": "citalopram", "strength": "20 mg", "sig": "PO QD", "refills_remaining": 1, "status": "active", "last_filled": "2026-11-01"}
+        )
+        _, cel_lasa = process_caller_request("Please refill my Celebrex", "P-103", store)
+        self.assertEqual(cel_lasa.action, "lasa_disambiguate")
+
+        # 7. _clean_fda_warning() preserves leading dose prose & strips multi-paren cross-refs
+        self.assertEqual(
+            _clean_fda_warning("5 mg of apixaban is taken twice daily for stroke prevention."),
+            "5 mg of apixaban is taken twice daily for stroke prevention.",
+        )
+        self.assertEqual(
+            _clean_fda_warning("Avoid taking NSAIDs (see Dosage (2.1) and Warnings (5.1)) without consulting your doctor."),
+            "Avoid taking NSAIDs without consulting your doctor.",
+        )
+
+        # 8. check_critical_tokens() comma-paced digits, spoken digits, decimal, date safety, multi-word, hyphenated drug
+        self.assertTrue(check_critical_tokens("Confirmed for R X, 4, 0, 9, 2.", ["RX-4092"])[0])
+        self.assertTrue(check_critical_tokens("Confirmed for R X four, zero, nine, two.", ["RX-4092"])[0])
+        self.assertTrue(check_critical_tokens("Take zero point one two five milligrams.", ["0.125 mg"])[0])
+        self.assertFalse(check_critical_tokens("December 12, 2026", ["122026"])[0])
+        self.assertFalse(check_critical_tokens("I do not know.", ["no known drug allergies"])[0])
+        self.assertTrue(check_critical_tokens("Amoxicillin clavulanate 875 mg.", ["amoxicillin-clavulanate"])[0])
+
+        # 9. speak_and_verify(): targeted phonetic retry, numeric-only pacing retry, and no-downgrade guard
+        buf = io.BytesIO()
+        with wave.open(buf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(b"\x00\x00" * 12000)
+        dummy_wav = buf.getvalue()
+
+        bridge = GradiumBridge(api_key="test-key")
+        tts_calls = []
+        stt_calls = []
+
+        def fake_tts(text, voice_id=None, padding_bonus=0.0):
+            tts_calls.append((text, padding_bonus))
+            return dummy_wav + bytes([len(tts_calls)]), 10.0
+
+        # (a) Targeted phonetic retry: only missed drug (apixaban) is respelled, ibuprofen stays natural
+        stt_seq_a = iter(["ibuprofen only", "uh pik suh ban and ibuprofen"])
+        with patch.object(bridge, "tts_wav", side_effect=fake_tts), patch.object(
+            bridge, "stt_wav", side_effect=lambda wav, **kw: (stt_calls.append(kw.get("keywords")) or next(stt_seq_a), 5.0)
+        ):
+            res_a = bridge.speak_and_verify("Take apixaban with ibuprofen.", critical_tokens=["apixaban", "ibuprofen"])
+        self.assertTrue(res_a.layer4_passed)
+        self.assertTrue(res_a.retried_with_phonetics)
+        self.assertIn("uh-pik-suh-ban", res_a.spoken_text)
+        self.assertIn("ibuprofen", res_a.spoken_text)
+        self.assertNotIn("eye-byoo-pro-fen", res_a.spoken_text)
+        self.assertIn("apixaban", stt_calls[0])
+
+        # (b) Numeric-only miss: retries with padding_bonus=0.8 and NO phonetic respelling
+        tts_calls.clear()
+        stt_seq_b = iter(["apixaban", "apixaban R X, 4, 0, 9, 2"])
+        with patch.object(bridge, "tts_wav", side_effect=fake_tts), patch.object(
+            bridge, "stt_wav", side_effect=lambda wav, **kw: (next(stt_seq_b), 5.0)
+        ):
+            res_b = bridge.speak_and_verify("apixaban RX-4092", critical_tokens=["apixaban", "RX-4092"])
+        self.assertTrue(res_b.layer4_passed)
+        self.assertFalse(res_b.retried_with_phonetics)
+        self.assertEqual(tts_calls[1][1], 0.8)
+        self.assertNotIn("uh-pik-suh-ban", res_b.spoken_text)
+
+        # (c) No-downgrade guard: Pass 2 misses MORE tokens (2 vs 1), so Pass 1 audio is kept
+        tts_calls.clear()
+        stt_seq_c = iter(["ibuprofen only", "neither word"])
+        with patch.object(bridge, "tts_wav", side_effect=fake_tts), patch.object(
+            bridge, "stt_wav", side_effect=lambda wav, **kw: (next(stt_seq_c), 5.0)
+        ):
+            res_c = bridge.speak_and_verify("Take apixaban with ibuprofen.", critical_tokens=["apixaban", "ibuprofen"])
+        self.assertFalse(res_c.layer4_passed)
+        self.assertFalse(res_c.retried_with_phonetics)
+        self.assertEqual(res_c.wav_bytes, dummy_wav + b"\x01")
+        self.assertEqual(res_c.roundtrip_transcript, "ibuprofen only")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

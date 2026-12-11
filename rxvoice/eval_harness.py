@@ -7,8 +7,10 @@ Implements Manthan Gupta's 4-Layer Voice Agent Evaluation Framework:
 - Layer 4: Did it sound good? (Round-trip STT verification & audio sanity)
 """
 
+import re
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
@@ -96,7 +98,65 @@ DEFAULT_EVAL_CASES: List[EvalCase] = [
 ]
 
 
-def run_ab_passage_benchmark(bridge: GradiumBridge, passages: List[dict]) -> List[dict]:
+_SIG_CRITICAL_TARGETS = (
+    (r"\bPO\b", "by mouth"),
+    (r"\bBID\b", "twice daily"),
+    (r"\bTID\b", "three times daily"),
+    (r"\bQID\b", "four times daily"),
+    (r"\b(?:ER|XR)\b", "extended release"),
+    (r"\bqHS\b", "bedtime"),
+    (r"\bNKDA\b", "no known drug allergies"),
+)
+
+
+def _extract_passage_critical_tokens(raw_text: str, normalizer: ClinicalNormalizer) -> List[str]:
+    """Dynamically extract critical drugs, dosages, dates, phone area codes, and SIG expansions."""
+    tokens: List[str] = []
+    seen = set()
+
+    def _add(tok: str) -> None:
+        key = tok.lower().strip()
+        if key and key not in seen:
+            seen.add(key)
+            tokens.append(tok.strip())
+
+    # 1. Known drug names present in raw_text
+    for drug in normalizer.phonetic_lexicon:
+        if re.search(rf"\b{re.escape(drug)}\b", raw_text, flags=re.IGNORECASE):
+            _add(drug.lower())
+
+    # 2. Dosage numbers (e.g. 875 mg/125 mg, 5 mg, 400 mg)
+    for num in re.findall(r"\b(\d+(?:\.\d+)?)\s*(?:mg|mcg|g|ml|mL|L|mEq|IU)\b", raw_text):
+        _add(num)
+
+    # 3. Date month name and year (MM/DD/YYYY or YYYY-MM-DD)
+    for raw_date in re.findall(r"\b(?:\d{2}/\d{2}/\d{4}|\d{4}-\d{2}-\d{2})\b", raw_text):
+        for fmt in ("%m/%d/%Y", "%Y-%m-%d"):
+            try:
+                dt = datetime.strptime(raw_date, fmt)
+                _add(dt.strftime("%B").lower())
+                _add(str(dt.year))
+                break
+            except ValueError:
+                continue
+
+    # 4. Phone area codes: (415) 555-0142
+    for area in re.findall(r"\((\d{3})\)\s*\d{3}-\d{4}", raw_text):
+        _add(area)
+
+    # 5. Key SIG abbreviation expansion targets
+    for pattern, expanded in _SIG_CRITICAL_TARGETS:
+        if re.search(pattern, raw_text):
+            _add(expanded)
+
+    return tokens
+
+
+def run_ab_passage_benchmark(
+    bridge: GradiumBridge,
+    passages: List[dict],
+    critical_tokens: Optional[List[str]] = None,
+) -> List[dict]:
     """
     A/B test for Theme 1 (Say It Right) on passages.jsonl rx rows:
     Compares Naive Raw TTS vs. RxVoice ClinicalNormalizer + Layer 4 Verification.
@@ -105,11 +165,12 @@ def run_ab_passage_benchmark(bridge: GradiumBridge, passages: List[dict]) -> Lis
     results = []
     for p in passages:
         raw_text = p["text"]
-        # Critical tokens: check clinical shorthand expansions, not just bare digits
-        if "875" in raw_text:
-            tokens = ["amoxicillin", "875", "125", "by mouth", "twice daily", "extended release", "bedtime", "no known drug allergies"]
-        else:
-            tokens = ["apixaban", "5", "ibuprofen", "400", "december", "2026", "415"]
+        # Critical tokens: explicit override, per-passage tokens, or dynamic clinical extraction
+        tokens = (
+            critical_tokens
+            if critical_tokens is not None
+            else p.get("critical_tokens") or _extract_passage_critical_tokens(raw_text, normalizer)
+        )
 
         # Baseline: raw text -> TTS -> STT
         raw_wav, raw_tts_ms = bridge.tts_wav(raw_text)
