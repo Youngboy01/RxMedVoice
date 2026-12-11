@@ -9,7 +9,7 @@ import json
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 
 DEFAULT_LEXICON_PATH = Path(__file__).resolve().parent.parent / "data" / "pronunciation_lexicon.json"
 
@@ -130,7 +130,12 @@ class ClinicalNormalizer:
         else:
             self.phonetic_lexicon = {}
 
-    def normalize(self, text: str, use_phonetics: bool = False) -> str:
+    def normalize(
+        self,
+        text: str,
+        use_phonetics: bool = False,
+        phonetic_targets: Optional[List[str]] = None,
+    ) -> str:
         out = text.strip()
 
         # 1. Expand phone numbers: (415) 555-0142
@@ -157,7 +162,7 @@ class ClinicalNormalizer:
 
         # 5. Expand dosage ratios: 875 mg/125 mg -> 875 milligrams and 125 milligrams
         out = re.sub(
-            rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})",
+            rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\b",
             lambda m: (
                 f"{m.group(1)} {UNIT_MAP[m.group(2)]} and "
                 f"{m.group(3)} {UNIT_MAP[m.group(4)]}"
@@ -188,7 +193,14 @@ class ClinicalNormalizer:
 
         # 11. Optional phonetic respelling for hard drug names (fallback or explicit mode)
         if use_phonetics and self.phonetic_lexicon:
+            target_set = (
+                {t.lower().strip() for t in phonetic_targets if t and t.strip()}
+                if phonetic_targets is not None
+                else None
+            )
             for drug, respelling in self.phonetic_lexicon.items():
+                if target_set is not None and drug.lower() not in target_set:
+                    continue
                 out = re.sub(rf"\b{re.escape(drug)}\b", respelling, out, flags=re.IGNORECASE)
 
         # Clean extra whitespace

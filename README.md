@@ -52,15 +52,16 @@ flowchart TD
    - **Tier 1:** The caller's active Rx drugs, allergies, and **both sides of every LASA pair** symmetrically (so STT never masks a caller's LASA mix-up).
    - **Tier 2:** Cached formulary and common OTC interaction drugs (`ibuprofen`, `acetaminophen`, `aspirin`, etc.).
 3. **Disfluency Cleanup & Context-First Resolution (`safety_gate.py`):**
-   - `clean_disfluencies()` strips fillers (`um`, `uh`) and resolves self-corrections (*"hydralazine? wait no, hydroxyzine"*).
+   - `clean_disfluencies()` implements **Heeman & Allen / Shriberg** disfluency cleanup: strips polite idioms (`"sorry to bother you"`), fillers (`um`, `uh`, `like,`), hyphenated partial-word cutoffs (`"hydro- hydroxyzine"`), 1–3 word alphabetic rough-copy repetitions while protecting spoken ITN digits (`"four four zero nine"`), and resolves punctuation-gated edit markers (`"Wait, no. Sorry."`, `"scratch that"`, `"make that"`, `"my bad"`, `"? no,"`).
+   - `detect_intent()` implements **Clause-Scoped NegEx/ConText + Action-Polarity**, masking `[PSEU]` pseudo-negations (`don't know`, `do not stop`, `no refills`), guarding interrogatives (`should I not take...` $\rightarrow$ `dosage_info`), routing double negatives (`don't cancel` $\rightarrow$ `clarify_intent`), handling contrastive replacement ellipsis (`"don't refill X, rather Y"`), and evaluating action polarity per clause.
    - `extract_rx_id()` normalizes spoken homophones (`r`/`are`/`our`, `x`/`ex`, `dash`/`hyphen`), spoken digit words (`zero`–`nine`, `oh`), and falls back to **patient-scoped 3–8 digit matching** against RAM `PatientContext` (supporting arbitrary prefixes like `RX-4092`, `MED-7319`, `ID-234`, while guarding against dose-unit collisions like `500 mg`).
-   - `resolve_drugs()` matches exact drug names, **masks matched spans**, and runs fuzzy unigram/bigram/trigram matching on remaining tokens—preventing clean LASA drugs like `prednisone` from falsely fuzzy-matching `prednisolone`.
-   - `_resolve_layman_drug()` maps layman terms (`"blood thinner"`, `"cholesterol"`, `"antibiotic"`) via `drugs_cache.json` when only one matching active Rx exists.
+   - `resolve_drugs()` + `_filter_negated_drugs()` canonicalize **brand-to-generic** (`Eliquis` $\rightarrow$ `apixaban`, `Celebrex` $\rightarrow$ `celecoxib`), match exact/stuck-unit/4-gram-split drugs (`apixaban5mg`, `a pix a ban`), **mask matched spans** before fuzzy matching, and drop negated drugs/brands in contrastive refill turns (*"Don't refill Lipitor, refill Eliquis"*).
+   - `_resolve_layman_drug()` uses a **Consumer-to-EPC** bridge against NIH RxClass (`DAILYMED` + `ATC` `trans=0`) and openFDA `pharm_class_epc` metadata in `drugs_cache.json` when only one matching active Rx exists.
 4. **Deterministic Safety Gates & Two-Phase Commit (`safety_gate.py` + `memory_store.py`):**
-   - Enforces explicit `cancel` / `clarify_intent` guards (so `"unknown"` or negated intents never auto-refill), LASA disambiguation (with multi-turn `prior_intent` support), generalized direct + cross-reactive allergy blocks, dosage/interaction guidance, singular/plural refill grammar, and atomic WAL-mode SQLite decrement + read-back verification before speech is generated. Audit logs are dispatched on a tracked background thread (`flush_audit_logs()`).
+   - Enforces explicit `cancel` / `clarify_intent` guards (so `"unknown"` or negated intents never auto-refill), **FDA POCA** (`BI-SIM` + phonetic key `>= 0.65` with USAN stem guard) + ISMP LASA disambiguation (with multi-turn `prior_intent` support), generalized direct + RxClass/EPC cross-reactive allergy blocks, **MedlinePlus Connect / openFDA SPL**-cleaned dosage & interaction guidance, singular/plural refill grammar, and atomic WAL-mode SQLite decrement + read-back verification before speech is generated. Audit logs are dispatched on a tracked background thread (`flush_audit_logs()`).
 5. **Clinical Normalization & Layer 4 Round-Trip Verification (`normalizer.py` + `gradium_bridge.py`):**
    - `ClinicalNormalizer` expands clinical abbreviations (`PO BID`, `qHS`, `nocte`, `IVPB`, `SubQ`, `MDI`, `q<N>h`, `OD/OS/OU`, `mEq`, `IU`), dosage ratios (`875 mg/125 mg` $\rightarrow$ `875 milligrams and 125 milligrams`), decimals, dates/times, phone numbers, and comma-paces prescription IDs (`_spell_rx_id`: `"RX-6202"` $\rightarrow$ `"R X, 6, 2, 0, 2"`).
-   - `speak_and_verify()` transcribes the generated `.wav` back through Gradium STT and verifies critical tokens (`check_critical_tokens()`), handling digit boundaries, spoken number words (`0`–`12` $\leftrightarrow$ `zero`–`twelve`), and syllable-joined phonetic forms.
+   - `speak_and_verify()` transcribes the generated `.wav` back through **keyword-boosted** Gradium STT and verifies critical tokens (`check_critical_tokens()`), normalizing comma-paced single-digit runs, spoken digit sequences (`"four, zero, nine, two"`, `"zero point one two five"`), multi-word clinical phrases, and phonetic keys. On failure, it runs a **targeted per-token Pass 2 retry** (phonetic respelling only for missed drugs, or `padding_bonus=0.8` pacing for missed numbers) guarded by a **no-downgrade check**.
    - Disk caching in `outputs/cache/` avoids duplicate Gradium API credit spend, and `tts_stream_wav()` streams via `client.tts_stream()` (patching RIFF/`data` WAV headers with `_patch_wav_header()`) with a measured **Time-to-First-Audio (TTFA) of `721.9 ms`** (`5,325.1 ms` total, `9.36 s` audio).
 
 ---
@@ -126,7 +127,7 @@ RxMedVoice/
 │   ├── lasa_pairs.json
 │   ├── pronunciation_lexicon.json
 │   └── pharmacy.db
-├── tests/                          # Deterministic unit & regression tests (13/13 passing)
+├── tests/                          # Deterministic unit & regression tests (19/19 passing)
 │   └── test_core.py
 ├── docs/
 │   └── FINDINGS.md                 # 5 data-backed findings for TensorTonic submission

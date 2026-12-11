@@ -2,76 +2,189 @@
   "amoxicillin-clavulanate": {
     "name": "amoxicillin-clavulanate",
     "rxcui": "617993",
-    "warnings": "Penicillin-class antibiotic. Do not take if allergic to penicillin."
+    "warnings": "Penicillin-class antibiotic. Do not take if allergic to penicillin.",
+    "interactions": "Tell your pharmacist if you take warfarin, probenecid, or allopurinol.",
+    "pharm_class_epc": [
+      "Penicillin-class Antibacterial [EPC]",
+      "beta-Lactamase Inhibitor [EPC]"
+    ],
+    "brand_names": [
+      "augmentin"
+    ]
   },
   "apixaban": {
     "name": "apixaban",
     "rxcui": "1364430",
-    "warnings": "Anticoagulant. Avoid NSAIDs like ibuprofen due to bleeding risk."
+    "warnings": "Anticoagulant. Avoid NSAIDs like ibuprofen due to bleeding risk.",
+    "interactions": "Avoid NSAIDs such as ibuprofen or naproxen, which increase bleeding risk.",
+    "pharm_class_epc": [
+      "Factor Xa Inhibitor [EPC]",
+      "Anticoagulant"
+    ],
+    "brand_names": [
+      "eliquis"
+    ]
   },
   "atorvastatin": {
     "name": "atorvastatin",
     "rxcui": "83367",
-    "warnings": "Statin lipid-lowering agent. Report unexplained muscle pain."
+    "warnings": "Statin lipid-lowering agent. Report unexplained muscle pain.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "HMG-CoA Reductase Inhibitor [EPC]"
+    ],
+    "brand_names": [
+      "lipitor"
+    ]
   },
   "metformin": {
     "name": "metformin",
     "rxcui": "6809",
-    "warnings": "Take with meals to reduce gastrointestinal upset."
+    "warnings": "Take with meals to reduce gastrointestinal upset.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "Biguanide [EPC]"
+    ],
+    "brand_names": [
+      "glucophage"
+    ]
   },
   "hydralazine": {
     "name": "hydralazine",
     "rxcui": "5470",
-    "warnings": "Antihypertensive vasodilator. Monitor blood pressure."
+    "warnings": "Antihypertensive vasodilator. Monitor blood pressure.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "Arteriolar Vasodilator [EPC]",
+      "Antihypertensive"
+    ],
+    "brand_names": [
+      "apresoline"
+    ]
   },
   "hydroxyzine": {
     "name": "hydroxyzine",
     "rxcui": "5553",
-    "warnings": "Antihistamine. May cause drowsiness."
+    "warnings": "Antihistamine. May cause drowsiness.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "Histamine-1 Receptor Antagonist [EPC]",
+      "Antihistamine"
+    ],
+    "brand_names": [
+      "atarax",
+      "vistaril"
+    ]
   },
   "prednisone": {
     "name": "prednisone",
     "rxcui": "8640",
-    "warnings": "Corticosteroid. Take with food; do not stop abruptly."
+    "warnings": "Corticosteroid. Take with food; do not stop abruptly.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "Corticosteroid [EPC]"
+    ],
+    "brand_names": [
+      "deltasone"
+    ]
   },
   "prednisolone": {
     "name": "prednisolone",
     "rxcui": "8638",
-    "warnings": "Corticosteroid. Monitor blood glucose."
+    "warnings": "Corticosteroid. Monitor blood glucose.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "Corticosteroid [EPC]"
+    ],
+    "brand_names": [
+      "prelone"
+    ]
   },
   "glipizide": {
     "name": "glipizide",
     "rxcui": "4821",
-    "warnings": "Sulfonylurea. Take 30 minutes before breakfast; watch for hypoglycemia."
+    "warnings": "Sulfonylurea. Take 30 minutes before breakfast; watch for hypoglycemia.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "Sulfonylurea [EPC]"
+    ],
+    "brand_names": [
+      "glucotrol"
+    ]
   },
   "glyburide": {
     "name": "glyburide",
     "rxcui": "4815",
-    "warnings": "Sulfonylurea. High risk of prolonged hypoglycemia in elderly."
+    "warnings": "Sulfonylurea. High risk of prolonged hypoglycemia in elderly.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "Sulfonylurea [EPC]"
+    ],
+    "brand_names": [
+      "diabeta"
+    ]
   },
   "celecoxib": {
     "name": "celecoxib",
-    "rxcui": "unknown",
-    "warnings": "Follow prescriber instructions."
+    "rxcui": "140587",
+    "warnings": "NSAID. Avoid taking with other NSAIDs or anticoagulants without physician approval.",
+    "interactions": "Increases bleeding risk with blood thinners such as apixaban or warfarin.",
+    "pharm_class_epc": [
+      "Nonsteroidal Anti-inflammatory Drug [EPC]",
+      "Cyclooxygenase Inhibitor [EPC]"
+    ],
+    "brand_names": [
+      "celebrex"
+    ]
   },
   "citalopram": {
     "name": "citalopram",
-    "rxcui": "unknown",
-    "warnings": "Follow prescriber instructions."
+    "rxcui": "2556",
+    "warnings": "SSRI antidepressant. Do not stop taking abruptly without consulting your doctor.",
+    "interactions": "Avoid combining with MAOIs or NSAIDs without consulting your pharmacist.",
+    "pharm_class_epc": [
+      "Selective Serotonin Reuptake Inhibitor [EPC]"
+    ],
+    "brand_names": [
+      "celexa"
+    ]
   },
   "levothyroxine": {
     "name": "levothyroxine",
     "rxcui": "10582",
-    "warnings": "Take on an empty stomach 30 to 60 minutes before breakfast."
+    "warnings": "Take on an empty stomach 30 to 60 minutes before breakfast.",
+    "interactions": "",
+    "pharm_class_epc": [
+      "L-Thyroxine [EPC]"
+    ],
+    "brand_names": [
+      "synthroid"
+    ]
   },
   "ibuprofen": {
     "name": "ibuprofen",
     "rxcui": "5640",
-    "warnings": "NSAID. Increases bleeding risk when combined with anticoagulants like apixaban."
+    "warnings": "NSAID. Increases bleeding risk when combined with anticoagulants like apixaban.",
+    "interactions": "Increases bleeding risk with blood thinners such as apixaban or warfarin.",
+    "pharm_class_epc": [
+      "Nonsteroidal Anti-inflammatory Drug [EPC]"
+    ],
+    "brand_names": [
+      "advil",
+      "motrin"
+    ]
   },
   "lisinopril": {
     "name": "lisinopril",
     "rxcui": "29046",
-    "warnings": "ACE inhibitor. Avoid potassium supplements without physician approval."
+    "warnings": "ACE inhibitor. Avoid potassium supplements without physician approval.",
+    "interactions": "Avoid potassium supplements, salt substitutes, and frequent NSAIDs without physician approval.",
+    "pharm_class_epc": [
+      "Angiotensin Converting Enzyme Inhibitor [EPC]"
+    ],
+    "brand_names": [
+      "prinivil",
+      "zestril"
+    ]
   }
 }

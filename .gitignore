@@ -22,5 +22,6 @@ outputs/
 *.db-wal
 *.db-shm
 
-# Internal handoff notes (local only)
+# Internal handoff & audit notes (local only)
 docs/PROJECT_HANDOFF.md
+problems.md
