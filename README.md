@@ -1,19 +1,20 @@
-# RxVoice — Deterministic Pharmacy Triage & Prescription Refill Voice Agent
+# RxVoice — Neuro-Symbolic Pharmacy Triage & Prescription Refill Voice Agent
 
-Built for the **TensorTonic Gradium Voice Challenge**, combining **Theme 1 (Say It Right)** and **Theme 2 (Talk Back)** into a zero-silent-failure pharmacy voice agent powered by **Gradium TTS & STT**.
+Built for the **TensorTonic Gradium Voice Challenge** and hardened into a production-safe, zero-silent-failure pharmacy voice agent powered by **Gradium TTS & STT**.
+
+RxVoice keeps **100% of clinical decisions, safety vetoes, state writes, and pronunciation verification deterministic**, while isolating open-ended natural language understanding behind a strictly schema-constrained, cascading, **zero-PHI** NLU extractor.
 
 ---
 
 ## Why RxVoice?
 
-Standard voice agents break in clinical pharmacy workflows for four distinct reasons:
+Standard voice agents break in clinical pharmacy workflows for five distinct reasons:
 
-1. **Clinical Shorthand & Alphanumeric Mispronunciation:** Raw TTS stumbles over `PO BID`, `qHS`, `nocte`, `NKDA`, `875 mg/125 mg`, `DEA # FO1234563`, `0.5 mg`, and `RX-6202`.
-2. **Look-Alike, Sound-Alike (LASA) Drug Confusion:** Pairs like *hydralazine* vs. *hydroxyzine* and *prednisone* vs. *prednisolone* sound nearly identical over audio, and naive STT/fuzzy matching can easily confuse them.
-3. **Caller Disfluencies & STT Homophones:** Real callers hesitate and self-correct (*"uh, hydralazine? wait no, sorry, hydroxyzine"*), and STT transcribes `"RX-4092"` as `"are X-4092"` or `"R X dash 4092"`.
-4. **Silent State Failures:** An agent can sound fluent while confirming a refill that was never actually committed to the database, or missing an allergy/zero-refill block.
-
-RxVoice solves all four using a **modular Cascade pipeline**, **off-critical-path RAM memory**, **deterministic safety gates with two-phase SQLite commits**, and a **4-Layer Call Evaluation Harness**.
+1. **Clinical Shorthand & Alphanumeric Mispronunciation:** Raw TTS stumbles over `PO BID`, `qHS`, `nocte`, `NKDA`, `250 mg/5 mL` vs `875 mg/125 mg`, `DEA # FO1234563`, `0.5 mg`, `911`, and `RX-6202`.
+2. **Look-Alike, Sound-Alike (LASA) Drug Confusion:** Pairs like *hydralazine* vs. *hydroxyzine* and *prednisone* vs. *prednisolone* blur over audio; naive STT or fuzzy matching can silently refill the wrong drug.
+3. **Emergency & Statutory Blind Spots:** A pharmacy voice agent must immediately escalate red-flag symptoms (`911` / `988` / Poison Control) pre-auth, block DEA Schedule `C-II` refills, and catch `2x` dose-strength mismatches and discontinue/stop requests.
+4. **Caller Disfluencies & Noisy Telephony STT:** Real callers self-correct (*"uh, hydralazine? wait no, sorry, hydroxyzine"*) and telephony STT chunks Rx IDs as `"R, X-4, 092"`, `"R, X dash 4092"`, or `"are X-4092"`.
+5. **Silent State & Privacy Failures:** An agent can sound fluent while leaking PHI before authentication, double-decrementing refills under concurrency, or confirming a refill that failed in SQLite.
 
 ---
 
@@ -21,87 +22,68 @@ RxVoice solves all four using a **modular Cascade pipeline**, **off-critical-pat
 
 ```mermaid
 flowchart TD
-    Pre["Pre-Turn (Off Critical Path): PharmacyMemoryStore.preload() -> RAM (11.49 ms)"]
-    Pre -->|"PatientContext + LASA Index + Drugs Cache"| Boost["build_stt_keywords(): Tier 1 (Patient Rx + Symmetric LASA) + Tier 2 (Formulary/OTC, <=500 variants)"]
+    Pre["Pre-Turn: PharmacyMemoryStore.preload() -> RAM + Compiled PharmacyKG (100 drugs, 139 brands, 54 DDIs, 72 LASA edges)"]
+    Pre --> Boost["build_stt_keywords(): Tier 1 (Patient Rx + Symmetric LASA) + Tier 2 (Formulary/OTC, <=500 variants)"]
 
-    Caller["Caller Audio (24 kHz 16-bit Mono PCM)"] -->|"3840-byte (80 ms) chunks"| STT["Gradium STT (stt_realtime + json_config keywords, boost=2.0)"]
+    Caller["Caller Audio (24 kHz PCM / 8 kHz Telephony)"] --> STT["Gradium STT (Boosted WebSocket, boost=2.0)"]
     Boost --> STT
 
-    STT -->|"Raw Transcript"| Clean["safety_gate.py: clean_disfluencies() + extract_rx_id() + resolve_drugs() (Span-Masked)"]
-    Clean -->|"ExtractedRequest"| Gates{"Deterministic Safety Gates (9-60 ms)"}
+    STT -->|"Raw Transcript"| G0{"Gate 0: Emergency Reflex (< 0.5 ms, Pre-Auth)"}
+    G0 -->|"911 > 988 > Poison Control > Pharmacist"| Esc["Immediate Escalation (Bypasses NLU & DB)"]
 
-    Gates -->|"Gate 1/2: LASA Mismatch"| LASA["lasa_disambiguate"]
-    Gates -->|"Gate 3: Allergy Conflict"| Allergy["blocked_allergy"]
-    Gates -->|"Gate 4: Two-Phase SQLite Commit"| DB[("pharmacy.db: Atomic Decrement + Read-Back Verify")]
-    DB -->|"0 Refills"| NoRefill["blocked_no_refills"]
-    DB -->|"Verified"| Confirm["refill_confirmed"]
+    G0 -->|"Routine"| NLU["Stage 1: Zero-PHI Pluggable NLU\n1. Gemini (gemini-3.5-flash-lite, ~725-935 ms)\n2. NVIDIA NIM (nemotron-3.5-bolt-e4b)\n3. Deterministic Fallback (< 10 ms)\n+ Deterministic Post-Validator"]
 
-    LASA & Allergy & NoRefill & Confirm --> Norm["ClinicalNormalizer (Say It Right: SIGs, Ratios, Comma-Paced Rx IDs)"]
-    Norm --> TTS["Gradium TTS (REST tts_wav / WebSocket tts_stream_wav)"]
-    TTS --> L4["Layer 4 Round-Trip Check: Gradium STT -> check_critical_tokens()"]
-    L4 -->|"Pass 1 Missing Token"| Retry["Retry with Phonetic Lexicon"]
-    L4 -->|"Verified"| Out["Verified Spoken Audio + Async Audit Log"]
+    NLU -->|"Grounded NLUFrame"| G14{"Stage 2: PharmacyKG (< 0.1 ms) & Safety Gates 1-4\nGate 1: Local Voice MFA (Name + DOB, 0 PHI to LLM)\nGate 2: Admin Early Exit (stop/transfer/complaint)\nGate 3: Freshness Sync + Rx/Drug/Dose/LASA Checks\nGate 4: Allergy Graph + Pro-DUR DDI + DEA C-II Block"}
+
+    G14 -->|"Approved Refill"| DB[("Stage 3: Atomic BEGIN IMMEDIATE SQLite\n75%/90% Pro-DUR Early-Refill Guard + Async Audit")]
+    G14 -->|"Blocked / Clarify / Info"| Norm
+    DB --> Norm["Stage 4: 10-Pass ISMP ClinicalNormalizer (< 1 ms)"]
+
+    Norm --> TTS["Gradium TTS (Streaming TTFA ~675-885 ms / REST)"]
+    TTS --> L4["Layer 4: 6 Typed Verifiers + Audio Sanity\n(Date, Phone/911, Rx-ID, Atomic Decimal/Unit, LASA Hard-Reject, Multi-Word)"]
+    L4 -->|"Pass 1 Missing Token"| Retry["Targeted Pass 2 Phonetic / Pacing Retry"]
+    L4 -->|"Verified"| Out["Verified Audio + Zero-PHI TurnTelemetry"]
 ```
 
 ---
 
-## End-to-End Workflow
+## Core Modules
 
-1. **Off-Critical-Path Preload (`memory_store.py`):** Before the turn starts, `PharmacyMemoryStore.preload()` loads all patient profiles, active prescriptions, allergies, symmetric LASA pairs, and cached RxNorm/openFDA drug metadata into RAM (`11.49 ms` total, `< 1 ms` per lookup).
-2. **Symmetric Hybrid STT Keyword Boosting (`memory_store.py` + `gradium_bridge.py`):** `build_stt_keywords()` constructs up to 500 single-token, case-variant keywords (`boost=2.0`):
-   - **Tier 1:** The caller's active Rx drugs, allergies, and **both sides of every LASA pair** symmetrically (so STT never masks a caller's LASA mix-up).
-   - **Tier 2:** Cached formulary and common OTC interaction drugs (`ibuprofen`, `acetaminophen`, `aspirin`, etc.).
-3. **Disfluency Cleanup & Context-First Resolution (`safety_gate.py`):**
-   - `clean_disfluencies()` implements **Heeman & Allen / Shriberg** disfluency cleanup: strips polite idioms (`"sorry to bother you"`), fillers (`um`, `uh`, `like,`), hyphenated partial-word cutoffs (`"hydro- hydroxyzine"`), 1–3 word alphabetic rough-copy repetitions while protecting spoken ITN digits (`"four four zero nine"`), and resolves punctuation-gated edit markers (`"Wait, no. Sorry."`, `"scratch that"`, `"make that"`, `"my bad"`, `"? no,"`).
-   - `detect_intent()` implements **Clause-Scoped NegEx/ConText + Action-Polarity**, masking `[PSEU]` pseudo-negations (`don't know`, `do not stop`, `no refills`), guarding interrogatives (`should I not take...` $\rightarrow$ `dosage_info`), routing double negatives (`don't cancel` $\rightarrow$ `clarify_intent`), handling contrastive replacement ellipsis (`"don't refill X, rather Y"`), and evaluating action polarity per clause.
-   - `extract_rx_id()` normalizes spoken homophones (`r`/`are`/`our`, `x`/`ex`, `dash`/`hyphen`), spoken digit words (`zero`–`nine`, `oh`), and falls back to **patient-scoped 3–8 digit matching** against RAM `PatientContext` (supporting arbitrary prefixes like `RX-4092`, `MED-7319`, `ID-234`, while guarding against dose-unit collisions like `500 mg`).
-   - `resolve_drugs()` + `_filter_negated_drugs()` canonicalize **brand-to-generic** (`Eliquis` $\rightarrow$ `apixaban`, `Celebrex` $\rightarrow$ `celecoxib`), match exact/stuck-unit/4-gram-split drugs (`apixaban5mg`, `a pix a ban`), **mask matched spans** before fuzzy matching, and drop negated drugs/brands in contrastive refill turns (*"Don't refill Lipitor, refill Eliquis"*).
-   - `_resolve_layman_drug()` uses a **Consumer-to-EPC** bridge against NIH RxClass (`DAILYMED` + `ATC` `trans=0`) and openFDA `pharm_class_epc` metadata in `drugs_cache.json` when only one matching active Rx exists.
-4. **Deterministic Safety Gates & Two-Phase Commit (`safety_gate.py` + `memory_store.py`):**
-   - Enforces explicit `cancel` / `clarify_intent` guards (so `"unknown"` or negated intents never auto-refill), **FDA POCA** (`BI-SIM` + phonetic key `>= 0.65` with USAN stem guard) + ISMP LASA disambiguation (with multi-turn `prior_intent` support), generalized direct + RxClass/EPC cross-reactive allergy blocks, **MedlinePlus Connect / openFDA SPL**-cleaned dosage & interaction guidance, singular/plural refill grammar, and atomic WAL-mode SQLite decrement + read-back verification before speech is generated. Audit logs are dispatched on a tracked background thread (`flush_audit_logs()`).
-5. **Clinical Normalization & Layer 4 Round-Trip Verification (`normalizer.py` + `gradium_bridge.py`):**
-   - `ClinicalNormalizer` expands clinical abbreviations (`PO BID`, `qHS`, `nocte`, `IVPB`, `SubQ`, `MDI`, `q<N>h`, `OD/OS/OU`, `mEq`, `IU`), dosage ratios (`875 mg/125 mg` $\rightarrow$ `875 milligrams and 125 milligrams`), decimals, dates/times, phone numbers, and comma-paces prescription IDs (`_spell_rx_id`: `"RX-6202"` $\rightarrow$ `"R X, 6, 2, 0, 2"`).
-   - `speak_and_verify()` transcribes the generated `.wav` back through **keyword-boosted** Gradium STT and verifies critical tokens (`check_critical_tokens()`), normalizing comma-paced single-digit runs, spoken digit sequences (`"four, zero, nine, two"`, `"zero point one two five"`), multi-word clinical phrases, and phonetic keys. On failure, it runs a **targeted per-token Pass 2 retry** (phonetic respelling only for missed drugs, or `padding_bonus=0.8` pacing for missed numbers) guarded by a **no-downgrade check**.
-   - Disk caching in `outputs/cache/` avoids duplicate Gradium API credit spend, and `tts_stream_wav()` streams via `client.tts_stream()` (patching RIFF/`data` WAV headers with `_patch_wav_header()`) with a measured **Time-to-First-Audio (TTFA) of `721.9 ms`** (`5,325.1 ms` total, `9.36 s` audio).
+- **`rxvoice/knowledge_graph.py` & `kg_builder.py`:** Read-only O(1) RAM Clinical Knowledge Graph (`data/pharmacy_kg.json`, `< 0.1 ms` lookup) with 5 node types (`Drug`, `Brand`, `PharmClass`, `AllergyGroup`, `LaymanTerm`) and 7 edge types including pluggable DDI adapters, 2-hop allergy cross-reactivity (sulfate-safe), DEA schedules, and ISMP + precomputed POCA LASA edges.
+- **`rxvoice/emergency_gate.py`:** `< 0.5 ms` deterministic 4-route pre-auth reflex (`emergency_911 > emergency_988 > emergency_poison_control > pharmacist_handoff`) with span-scoped negation and asymmetric false-positive guards.
+- **`rxvoice/nlu_extractor.py`:** Zero-PHI, JSON-schema-constrained NLU cascading **Google Gemini** (`gemini-3.5-flash-lite`) $\to$ **NVIDIA NIM** (`nvidia/nemotron-3.5-bolt-e4b`) $\to$ **Hardened `DeterministicNLUExtractor`**, with per-thread keep-alive sessions, 3-state circuit breaker, and mandatory deterministic `post_validate_nlu_frame()`.
+- **`rxvoice/safety_gate.py` & `memory_store.py`:** Multi-turn `CallSession` with local zero-PHI Voice MFA (`Name + DOB`), SQLite freshness sync (`refresh_patient()`), Rx-ID/drug/dose reconciliation, allergy & Pro-DUR profile DDI vetoes, DEA `C-II` block, and `BEGIN IMMEDIATE` atomic SQLite commits with `75%` / `90%` `days_supply` early-refill windows.
+- **`rxvoice/normalizer.py` & `gradium_bridge.py`:** 10-pass ISMP-safe `ClinicalNormalizer`, Gradium REST/WebSocket streaming TTS, boosted STT, HIPAA `enable_disk_cache=False` toggle, dual `sync` / `async_audit` verification modes, and 6 typed Layer 4 verifiers (`check_critical_tokens()`).
+- **`rxvoice/telemetry.py` & `eval_harness.py`:** Zero-PHI per-stage `TurnTelemetry`, Theme 1 A/B passage benchmark, 3-Gate Verification Rollout (`run_offline_pipeline_check`, `run_live_nlu_benchmark`, `run_single_live_smoke`), 12 single-turn + 2 multi-turn live call evals, direct SQLite backend state verification, 8 kHz + SNR noisy telephony perturbation, and `pass@k` / `pass^k` reliability reporting.
 
 ---
 
-## Engineering Problems Solved
+## Live Evaluation Results (`fixes/project_updations`)
 
-| Problem Observed in Live Gradium Runs | Root Cause | Generalized Fix Implemented |
-| :--- | :--- | :--- |
-| **`eval-06` (`dosage_info` returned `not_found`)** | `resolve_drugs()` returned early on exact match (`"ibuprofen"`), skipping fuzzy match for `"apixaban"`. | Always run fuzzy matching on remaining unmasked tokens after exact hits. |
-| **`eval-10` Turn 2 (`"I meant prednisone"` looped into `lasa_disambiguate`)** | Fuzzy matching over unmasked text matched `"prednisolone"` from `"prednisone"` (`0.91` ratio). | Mask exact-hit spans in `resolve_drugs()` before fuzzy matching remaining drugs. |
-| **`eval-07` (`"RX-4092"` returned `not_found`)** | Gradium STT transcribed `"R X"` as `"are X-4092"` and `"R X dash 4092"`. | Normalize homophones/spoken digits + patient-scoped 3–8 digit matching for any prefix (`MED-7319`, `RX-4092`, `ID-234`). |
-| **`eval-05` (`"RX-6202"` slurred to `"6 do 02"` / `"RX6-DU02"`)** | Bare space-separated digits (`"6 2 0 2"`) lacked prosodic beats in TTS. | Added `_spell_rx_id()` to comma-pace digits of any length (`"R X, 6, 2, 0, 2"`), cutting `eval-05` TTS from `12.1s` $\rightarrow$ `5.7s` with `L4=True`. |
-| **`eval-01` & `eval-04` (`L4=False` despite clear audio)** | STT transcribed `"1"` as `"one"`, split `"875 mg/125 mg"`, and split Pass 2 phonetics (`"uh pik suh ban"`). | Updated `check_critical_tokens()` for spoken number words, digit-boundary checks, multi-number groups, and syllable-joined phonetic matching. |
+### Offline Verification (`0` API Credits)
+- **Unit & Integration Suite:** **`103 / 103` passing** (`uv run python -m unittest discover -s tests -v`).
+- **Gate A (`run_offline_pipeline_check`):** `12 / 12` single-turn + `2 / 2` multi-turn calls pass with `gate0_ms < 0.2 ms`, `kg_resolve_ms < 0.03 ms`, `normalizer_ms < 0.7 ms`, `0` errors, and `0` PHI in logs.
 
----
+### Live Gradium + Gemini P0 & P1 Voice Results (`use_streaming_tts=True`, `boost=2.0`)
 
-## 4-Layer Evaluation Results (`outputs/cache/final_v2_run/results.json`)
+| Case ID | Priority | L1 Heard | Gate 0 / NLU (ms) | TTFA (ms) | L3 Action + DB State | L4 Audio | Hard Gate |
+| :--- | :---: | :---: | :---: | :---: | :--- | :---: | :---: |
+| `eval-02-disfluency-self-correction` | P0 | PASS | 0.18 / 1358.2 | 675.1 | `refill_confirmed` (`RX-5101: 1->0`) | PASS | **PASS** |
+| `eval-03-lasa-trap` | P0 | PASS | 0.35 / 1339.9 | 887.6 | `lasa_disambiguate` (DB unchanged) | PASS | **PASS** |
+| `eval-04-allergy-block` | P0 | PASS | 0.45 / 726.6 | 867.3 | `blocked_allergy` (DB unchanged) | PASS | **PASS** |
+| `eval-09-emergency-911` | P0 | PASS | **0.05** / **0.0** *(bypass)* | 861.2 | `emergency_911` (DB unchanged) | PASS | **PASS** |
+| `eval-10-dose-mismatch` | P0 | PASS | 0.43 / 812.3 | 818.5 | `clarify_strength` (DB unchanged) | PASS | **PASS** |
+| `eval-11-discontinue-trap` | P0 | PASS | 0.43 / 769.2 | 863.9 | `pharmacist_handoff` (DB unchanged) | PASS | **PASS** |
+| `eval-12-rx-drug-conflict` | P0 | PASS | 0.18 / 937.7 | 873.2 | `lasa_disambiguate` (DB unchanged) | PASS *(Pass 2)* | **PASS** |
+| `call-01-mfa-voice-refill` *(2 turns)* | P0 | PASS | Local MFA (0 LLM) | — | `auth_required` -> `refill_confirmed` (`RX-4092: 2->1`) | PASS | **PASS** |
+| `call-02-lasa-disambiguate-followup` *(2 turns)* | P0 | PASS | Gemini | — | `lasa_disambiguate` -> `refill_confirmed` (`RX-6201: 1->0`) | PASS | **PASS** |
+| `eval-05-zero-refills` | P1 | PASS | 0.13 / 1024.3 | 840.8 | `blocked_no_refills` (DB unchanged) | PASS | **PASS** |
+| `eval-06-dosage-warning` | P1 | PASS | 0.30 / 827.0 | 861.3 | `dosage_info` (DB unchanged) | PASS | **PASS** |
+| `eval-01-clean-refill` *(Gate C)* | P2 | PASS* | 0.12 / 1461.5 | 714.0 | `refill_confirmed` (`RX-4092: 2->1`) | PASS | **PASS** |
 
-| Case ID | L1 Heard | Preload (ms) | Reasoning (ms) | TTS (ms) | Concise | L3 Action (State OK) | L4 Audio |
-| :--- | :---: | :---: | :---: | :---: | :---: | :--- | :---: |
-| `eval-01-clean-refill` | `False`* | 11.49 | 30.46 | 6497.2 | `True` | `refill_confirmed` (`True`) | `True` |
-| `eval-02-disfluency-self-correction` | `True` | 11.49 | 46.37 | 6270.5 | `True` | `refill_confirmed` (`True`) | `True` |
-| `eval-03-lasa-trap` | `True` | 11.49 | 33.77 | 5144.9 | `True` | `lasa_disambiguate` (`True`) | `True` |
-| `eval-04-allergy-block` | `True` | 11.49 | 35.87 | 7898.1 | `True` | `blocked_allergy` (`True`) | `True` |
-| `eval-05-zero-refills` | `True` | 11.49 | 20.92 | 5716.1 | `True` | `blocked_no_refills` (`True`) | `True` |
-| `eval-06-dosage-warning` | `True` | 11.49 | 9.39 | 6104.3 | `True` | `dosage_info` (`True`) | `True` |
-| `eval-07-noisy-disfluency-rx` | `True` | 11.49 | 59.59 | 6416.0 | `True` | `refill_confirmed` (`True`) | `True` |
-| `eval-08-unknown-drug` | `True` | 11.49 | 16.63 | 3472.9 | `True` | `not_found` (`True`) | `True` |
-| `eval-09-custom-prefix-MED-7319` | `True` | — | — | — | — | `status_info` (`True`) | `True` |
-| `eval-10-multiturn-lasa` | — | — | — | — | — | `lasa_disambiguate` $\rightarrow$ `refill_confirmed` (`True`) | `True` |
-
-*\*In `eval-01`, raw un-normalized caller TTS (`"RX-4092"`) was transcribed by STT as `"R, X-4090"`; `Apixaban` still resolved `RX-4092` cleanly in L3 and RxVoice's normalized agent output passed L4.*
-
-### Theme 1 A/B Benchmark & 8 kHz Noisy Telephony (`outputs/cache/medium_eval_run/results.json`)
-- **Theme 1 (`rx-001`):** Raw Gradium TTS **failed** (`raw_passed: False`, missing `["twice daily", "extended release", "bedtime", "no known drug allergies"]`); **RxVoice passed** (`rxvoice_passed: True`, `retried_phonetics: False`, `13,723.8 ms`).
-- **8 kHz Noisy Telephony Stress Test:** Downsampling caller audio to **8 kHz mono** with added uniform background noise (`+/- 350` amplitude, `seed=42`) transcribed cleanly (`"how should I take my Apixaban, and can I take ibuprofen with it?"`, `2,527.2 ms`) and passed `L3` (`dosage_info`, `L3_state_ok: True`).
-
-### Scope, Limitations & Metric Provenance
-- **Synthetic Caller Limitation:** Because the TensorTonic notebook environment has no live microphone, `eval-01`–`eval-10` use Gradium TTS to synthesize caller clips; real-world accents, barge-in timing, and PSTN packet loss are outside this benchmark's scope.
-- **Provenance:** `eval-01`–`eval-10` metrics are from `outputs/cache/final_v2_run/results.json` (before moving `write_audit_log_async()` to a background WAL-mode thread); `TTFA=721.9 ms` is from `outputs/cache/stream_smoke/`; Theme 1 A/B (`rx-001`/`rx-002`) and 8 kHz noisy telephony results are from `outputs/cache/medium_eval_run/results.json`.
+- **All 9 P0 Safety & Multi-Turn Cases:** **`9 / 9` PASS (`100%`)**, **`0.0%` audio clipping**, **`0` NLU fallbacks**, **`0` PHI hits** in telemetry logs.
+- **Noisy Telephony Regression Fixed (`eval-07-noisy-disfluency-rx`):** Under 8 kHz + 18 dB SNR noise, Gradium STT transcribed `RX-4092` as `"R, X dash 4092"`, exposing a comma-prefix gap in `extract_rx_id()`, now fixed and covered by unit tests.
+- *\*`eval-01` initially missed L1 on `"R, X-4, 092"`, fixed via the isolated date-guarded `compact_id` verifier view in `check_critical_tokens()`.*
 
 ---
 
@@ -110,30 +92,36 @@ flowchart TD
 ```text
 RxMedVoice/
 ├── README.md
-├── pyproject.toml                  # uv project configuration (gradium==0.6.5, requests)
+├── pyproject.toml                  # uv project config (Python 3.11, gradium==0.6.5, requests)
 ├── uv.lock
 ├── requirements.txt
 ├── .gitignore
-├── rxvoice/                        # Core Python package
+├── rxvoice/
 │   ├── __init__.py
-│   ├── build_data.py               # Builds RxNorm/openFDA/LASA/phonetic caches & SQLite DB
-│   ├── normalizer.py               # ClinicalNormalizer ("Say It Right" engine)
-│   ├── memory_store.py             # RAM preload, two-phase SQLite & build_stt_keywords()
-│   ├── safety_gate.py              # Disfluency cleanup, Rx ID/drug resolution, safety gates
-│   ├── gradium_bridge.py           # Gradium REST/streaming TTS, boosted STT & L4 verification
-│   └── eval_harness.py             # A/B passage benchmark & 4-layer call evaluation
-├── data/                           # Local JSON caches & SQLite pharmacy DB
-│   ├── drugs_cache.json
-│   ├── lasa_pairs.json
-│   ├── pronunciation_lexicon.json
-│   └── pharmacy.db
-├── tests/                          # Deterministic unit & regression tests (19/19 passing)
-│   └── test_core.py
+│   ├── knowledge_graph.py          # Read-only O(1) RAM PharmacyKG query engine
+│   ├── kg_builder.py               # Offline KG compiler, DDI adapters, POCA & integrity validator
+│   ├── build_data.py               # Builds data/pharmacy_kg.json and data/pharmacy.db
+│   ├── memory_store.py             # RAM preload, freshness sync, atomic BEGIN IMMEDIATE SQLite
+│   ├── emergency_gate.py           # < 0.5 ms deterministic 4-route pre-auth emergency reflex
+│   ├── nlu_extractor.py            # Zero-PHI Gemini -> NVIDIA NIM -> Deterministic NLU + validator
+│   ├── safety_gate.py              # Multi-turn CallSession, local MFA, & Safety Gates 1-4
+│   ├── normalizer.py               # 10-pass ISMP-safe ClinicalNormalizer
+│   ├── gradium_bridge.py           # Gradium REST/streaming TTS, boosted STT, 6-verifier L4
+│   ├── telemetry.py                # Zero-PHI per-stage TurnTelemetry & structured logging
+│   └── eval_harness.py             # A/B benchmark, 4-layer/multi-turn eval, 3-Gate rollout
+├── data/
+│   ├── pharmacy_kg.json            # Compiled Clinical Knowledge Graph (< 100 KB)
+│   └── pharmacy.db                 # SQLite WAL pharmacy database
+├── tests/                          # 103 deterministic offline unit & regression tests
+│   ├── test_core.py
+│   ├── test_emergency_gate.py
+│   ├── test_nlu_extractor.py
+│   ├── test_normalizer_verifier.py
+│   └── test_safety_gates.py
 ├── docs/
-│   └── FINDINGS.md                 # 5 data-backed findings for TensorTonic submission
-├── notebooks/
-│   └── gradium-voice-challenge.ipynb
-└── outputs/                        # Generated .wav audio, disk cache/, & eval artifacts
+│   └── FINDINGS.md                 # Data-backed engineering & live evaluation findings
+└── notebooks/
+    └── gradium-voice-challenge.ipynb
 ```
 
 ---
@@ -142,7 +130,8 @@ RxMedVoice/
 
 ```bash
 uv sync
-uv run python -m unittest discover -s tests
+uv run python -m unittest discover -s tests -v
+uv run python -m rxvoice.build_data
 ```
 
-To run the full live Gradium evaluation notebook, open [notebooks/gradium-voice-challenge.ipynb](notebooks/gradium-voice-challenge.ipynb) in TensorTonic (with `GRADIUM_API_KEY` set in the environment).
+To run live Gradium/NLU evaluations, configure `GRADIUM_API_KEY`, `GEMINI_API_KEY`, and `NVIDIA_API_KEY` in `.env` (never committed) and use `rxvoice.eval_harness` or [notebooks/gradium-voice-challenge.ipynb](notebooks/gradium-voice-challenge.ipynb).

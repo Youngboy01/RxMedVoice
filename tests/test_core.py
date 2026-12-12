@@ -4,8 +4,10 @@ Local unit tests for RxVoice deterministic pipeline (data, normalizer, memory, s
 """
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -19,7 +21,25 @@ from rxvoice.normalizer import ClinicalNormalizer
 class TestRxVoiceCore(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        tmp_data = Path(cls._tmp_dir.name)
+        tmp_kg = tmp_data / "pharmacy_kg.json"
+        cls._data_patches = [
+            patch("rxvoice.build_data.DATA_DIR", tmp_data),
+            patch("rxvoice.memory_store.DATA_DIR", tmp_data),
+            patch("rxvoice.knowledge_graph.DEFAULT_KG_PATH", tmp_kg),
+            patch("rxvoice.normalizer.DEFAULT_KG_PATH", tmp_kg),
+            patch("rxvoice.gradium_bridge.DEFAULT_KG_PATH", tmp_kg),
+        ]
+        for p in cls._data_patches:
+            p.start()
         build_all(fetch_live=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in reversed(cls._data_patches):
+            p.stop()
+        cls._tmp_dir.cleanup()
 
     def test_normalizer_rx001_and_rx002(self):
         norm = ClinicalNormalizer()
@@ -217,9 +237,10 @@ class TestRxVoiceCore(unittest.TestCase):
 
     def test_4layer_eval_deterministic(self):
         rows = run_4layer_eval(bridge=None, use_audio=False)
-        self.assertEqual(len(rows), 8)
+        self.assertEqual(len(rows), 12)
         for row in rows:
             self.assertTrue(row["L3_state_ok"], f"Failed state check: {row}")
+            self.assertTrue(row["L3_db_state_ok"], f"Failed DB state check: {row}")
             self.assertTrue(row["L2_concise"], f"Too verbose: {row}")
 
     def test_judge_audit_fixes(self):
@@ -232,21 +253,27 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertIn("20 milliequivalents", norm.normalize("Potassium chloride 20 mEq PO QD"))
         self.assertIn("1000 international units", norm.normalize("Vitamin D 1000 IU PO QD"))
 
-        # 2. LASA drugs outside drugs_cache (metronidazole -> metformin twin on P-103)
+        # 2. LASA drugs (metronidazole -> metformin twin on P-103)
         build_all(fetch_live=False)
         store = PharmacyMemoryStore()
         store.preload()
         _, lasa_dec = process_caller_request("Can I refill my metronidazole?", "P-103", store)
         self.assertEqual(lasa_dec.action, "lasa_disambiguate")
 
-        # 3. Generalized direct & class allergy gate
-        store.patients["P-101"].allergies = "Sulfa, Atorvastatin"
+        # 3. Generalized direct & class allergy gate (persisted in SQLite for Gate 3b freshness sync)
+        conn = sqlite3.connect(store.db_path)
+        conn.execute("UPDATE patients SET allergies = 'Sulfa, Atorvastatin' WHERE patient_id = 'P-101'")
+        conn.commit()
+        conn.close()
         _, allergy_dec = process_caller_request("Please refill my atorvastatin.", "P-101", store)
         self.assertEqual(allergy_dec.action, "blocked_allergy")
         self.assertIn("atorvastatin", allergy_dec.response_text.lower())
 
         # 4. Singular/plural refill grammar ("1 refill remaining") + background audit log
-        store.patients["P-101"].allergies = "NKDA"
+        conn = sqlite3.connect(store.db_path)
+        conn.execute("UPDATE patients SET allergies = 'NKDA' WHERE patient_id = 'P-101'")
+        conn.commit()
+        conn.close()
         _, refill_dec = process_caller_request("Please refill my apixaban RX-4092.", "P-101", store)
         self.assertEqual(refill_dec.action, "refill_confirmed")
         self.assertIn("1 refill remaining.", refill_dec.response_text)
@@ -322,8 +349,8 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(detect_intent("My doctor said don't stop my prednisone, can I refill it?"), "refill")
         # 3. Action-scoped polarity ("don't refill ... check status") -> status
         self.assertEqual(detect_intent("Actually don't refill my apixaban today, just check its status"), "status")
-        # 4. Interrogative negation ("Should I not take...") -> dosage_info
-        self.assertEqual(detect_intent("Should I not take ibuprofen with apixaban?"), "dosage_info")
+        # 4. Interrogative negation ("Should I not take...") -> interaction_query
+        self.assertEqual(detect_intent("Should I not take ibuprofen with apixaban?"), "interaction_query")
         # 5. Double negation ("Wait, don't cancel my refill!") -> unknown (safe clarify_intent)
         self.assertEqual(detect_intent("Wait, don't cancel my refill!"), "unknown")
         # 6. Domain pseudo-negation ("no refills left ... check") -> status
@@ -381,9 +408,8 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertNotIn("prednisolone", clean_disfluencies("Refill prednisolone, my bad, prednisone.").lower())
 
     def test_rxclass_epc_allergy_layman_and_fda_warning(self):
-        from rxvoice.build_data import _clean_fda_warning
+        from rxvoice.kg_builder import _clean_fda_warning
         from rxvoice.memory_store import PharmacyMemoryStore
-        from rxvoice.safety_gate import _find_conflicting_allergy, _resolve_layman_drug
 
         # 1. Sentence-bounded openFDA warning cleanup (never mid-word truncation)
         raw_fda = (
@@ -395,34 +421,35 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertLessEqual(len(cleaned.split()), 25)
         self.assertNotIn("BOXED WARNING", cleaned)
 
-        # 2. Sulfa antibiotic allergy must NOT false-positive on sulfonylureas (glipizide/glyburide)
-        self.assertIsNone(_find_conflicting_allergy("Sulfa", "glipizide", {"pharm_class_epc": ["Sulfonylurea [EPC]"]}))
-        self.assertIsNone(_find_conflicting_allergy("Sulfa", "glyburide", {"pharm_class_epc": ["Sulfonylurea [EPC]"]}))
-        self.assertEqual(
-            _find_conflicting_allergy("Sulfa", "sulfamethoxazole", {"pharm_class_epc": ["Sulfonamide Antibacterial [EPC]"]}),
-            "sulfa",
-        )
-
-        # 3. EPC-driven allergy matching works for novel drugs outside hardcoded lists
-        self.assertEqual(
-            _find_conflicting_allergy("Penicillin", "dicloxacillin", {"pharm_class_epc": ["Penicillin-class Antibacterial [EPC]"]}),
-            "penicillin",
-        )
-
-        # 4. Consumer-to-EPC layman lookup works for novel drugs via pharm_class_epc
+        # 2. Sulfa antibiotic allergy must NOT false-positive on sulfonylureas or sulfate salts
         build_all(fetch_live=False)
         store = PharmacyMemoryStore()
         store.preload()
-        store.drugs_cache["rosuvastatin"] = {
-            "name": "rosuvastatin",
-            "rxcui": "301542",
-            "warnings": "Take once daily.",
-            "pharm_class_epc": ["HMG-CoA Reductase Inhibitor [EPC]"],
-        }
+        kg = store.kg
+        self.assertIsNone(kg.check_allergy_conflict("Sulfa", "glipizide"))
+        self.assertIsNone(kg.check_allergy_conflict("Sulfa", "glyburide"))
+        self.assertIsNone(kg.check_allergy_conflict("Sulfa", "morphine sulfate"))
+        self.assertIsNone(kg.check_allergy_conflict("Sulfa", "albuterol sulfate"))
+        sulfa_hit = kg.check_allergy_conflict("Sulfa", "sulfamethoxazole")
+        self.assertIsNotNone(sulfa_hit)
+        self.assertEqual(sulfa_hit.matched_group, "sulfonamide_antibacterial")
+
+        # 3. AllergyGroup matching works across penicillin-class drugs & combos
+        amp_hit = kg.check_allergy_conflict("Penicillin", "ampicillin")
+        self.assertIsNotNone(amp_hit)
+        self.assertEqual(amp_hit.matched_group, "beta_lactam_penicillin")
+
+        # 4. Layman lookup resolves patient cholesterol statin via PharmacyKG
         store.patients["P-103"].prescriptions.append(
             {"rx_id": "RX-9999", "patient_id": "P-103", "drug_name": "rosuvastatin", "strength": "10 mg"}
         )
-        self.assertEqual(_resolve_layman_drug("Refill my cholesterol pill", store.get_patient("P-103"), store), "rosuvastatin")
+        self.assertEqual(
+            kg.resolve_layman_drugs(
+                "Refill my cholesterol pill",
+                [rx["drug_name"] for rx in store.get_patient("P-103").prescriptions],
+            ),
+            "rosuvastatin",
+        )
 
     def test_poca_lasa_brand_and_asr_artifacts(self):
         from rxvoice.memory_store import PharmacyMemoryStore
@@ -451,31 +478,41 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(brand_dec.drug_name, "apixaban")
         store.flush_audit_logs()
 
-        # 5. Dynamic Gate 2 POCA LASA tripwire for pair NOT in lasa_pairs.json (dopamine vs dobutamine)
-        store.drugs_cache["dopamine"] = {"name": "dopamine", "rxcui": "3628", "warnings": "", "pharm_class_epc": [], "brand_names": []}
-        store.drugs_cache["dobutamine"] = {"name": "dobutamine", "rxcui": "3616", "warnings": "", "pharm_class_epc": [], "brand_names": []}
-        store.patients["P-103"].prescriptions.append(
-            {"rx_id": "RX-8888", "patient_id": "P-103", "drug_name": "dobutamine", "strength": "250 mg", "sig": "IV", "refills_remaining": 1, "status": "active", "last_filled": "2026-11-01"}
+        # 5. Dynamic Gate 3f POCA LASA tripwire ONLY for out-of-formulary drugs (dopamine vs dobutamine)
+        import sqlite3
+        self.assertIsNone(store.kg.canonicalize("dopamine"))
+        store.kg._all_known_drugs_cache.append("dopamine")
+        conn = sqlite3.connect(store.db_path)
+        conn.execute(
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-8888', 'P-103', 'dobutamine', '250 mg', 'IV', 1, 'active', date('now', '-28 days'), 30)"
         )
+        conn.commit()
+        conn.close()
         _, dyn_lasa = process_caller_request("Please refill my dopamine.", "P-103", store)
         self.assertEqual(dyn_lasa.action, "lasa_disambiguate")
 
     def test_openfda_medlineplus_cleaning_and_interactions(self):
         from unittest.mock import patch
-        from rxvoice.build_data import _clean_fda_warning, fetch_drug_metadata
+        from rxvoice.kg_builder import _clean_fda_warning, _enrich_drug_live
         from rxvoice.memory_store import PharmacyMemoryStore
         from rxvoice.safety_gate import process_caller_request
 
-        # 1. Strip HTML, SPL cross-refs, regulatory boilerplate, and protect clinical abbreviations
+        # 1. Strip HTML, SPL cross-refs, regulatory boilerplate, TABLE/Store/Keep lines, and protect abbreviations
         raw_spl = (
             "<paragraph>17 INFORMATION FOR PATIENTS: Advise the patient to read the FDA-approved "
-            "patient labeling (Medication Guide). Avoid taking e.g. ibuprofen 400 mg. or naproxen "
-            "without talking to Dr. Smith (see Warnings and Precautions (5.1)).</paragraph>"
+            "patient labeling (Medication Guide). TABLE 1 Dosing summary. Store at 25 C. "
+            "Keep out of reach of children. Avoid taking e.g. ibuprofen 400 mg. or naproxen "
+            "without talking to Dr. Smith (see Warnings and Precautions (5.1)) .</paragraph>"
         )
         cleaned = _clean_fda_warning(raw_spl)
         self.assertNotIn("Advise the patient", cleaned)
+        self.assertNotIn("TABLE 1", cleaned)
+        self.assertNotIn("Store at", cleaned)
+        self.assertNotIn("Keep out of reach", cleaned)
         self.assertNotIn("(see Warnings", cleaned)
         self.assertNotIn("<paragraph>", cleaned)
+        self.assertNotIn(" .", cleaned)
         self.assertIn("e.g. ibuprofen 400 mg. or naproxen", cleaned)
         self.assertTrue(cleaned.endswith("."))
 
@@ -488,15 +525,13 @@ class TestRxVoiceCore(unittest.TestCase):
         unbreakable_long = " ".join(["word"] * 50) + "."
         self.assertEqual(_clean_fda_warning(unbreakable_long, max_words=20), "")
 
-        # 3. Mocked live metadata fetch: MedlinePlus consumer summary + exact openFDA query + drug_interactions
+        # 3. Mocked live metadata enrichment: combo-first query, OTC brand stopword filter, MedlinePlus summary
         seen_urls = []
 
         def fake_fetch(url, timeout=6):
             seen_urls.append(url)
             if "rxcui.json" in url:
-                return {"idGroup": {"rxnormId": ["11124"]}}
-            if "rxclass" in url:
-                return {"rxclassDrugInfoList": {"rxclassDrugInfo": []}}
+                return {"idGroup": {"rxnormId": ["11289"]}}
             if "connect.medlineplus.gov" in url:
                 return {
                     "feed": {
@@ -509,29 +544,30 @@ class TestRxVoiceCore(unittest.TestCase):
                 return {
                     "results": [
                         {
-                            "openfda": {"pharm_class_epc": ["Vitamin K Antagonist [EPC]"], "brand_names": [], "brand_name": ["Coumadin"]},
+                            "openfda": {
+                                "brand_name": ["Pain Relief Extra Strength", "Coumadin"],
+                            },
                             "spl_medguide": ["Advise the patient to read the Medication Guide. Avoid aspirin."],
-                            "drug_interactions": ["7.1 NSAIDs: Concurrent use with ibuprofen increases bleeding risk."],
                         }
                     ]
                 }
             return {}
 
-        with patch("rxvoice.build_data._fetch_json", side_effect=fake_fetch):
-            meta = fetch_drug_metadata("warfarin")
+        meta = {"rxcui": "", "warning": ""}
+        brands = {}
+        with patch("rxvoice.kg_builder._fetch_json", side_effect=fake_fetch):
+            _enrich_drug_live("warfarin", meta, brands)
 
-        self.assertEqual(meta["warnings"], "Warfarin is used to prevent blood clots from forming.")
-        self.assertEqual(meta["interactions"], "Concurrent use with ibuprofen increases bleeding risk.")
-        self.assertIn("coumadin", meta["brand_names"])
+        self.assertEqual(meta["warning"], "Warfarin is used to prevent blood clots from forming.")
+        self.assertIn("coumadin", brands)
+        self.assertNotIn("pain relief extra strength", brands)
         fda_urls = [u for u in seen_urls if "api.fda.gov" in u]
         self.assertTrue(fda_urls and "HUMAN%20PRESCRIPTION%20DRUG" in fda_urls[0] and "sort=effective_time:desc" in fda_urls[0])
 
-        # 4. Interaction-aware dosage_info response when a second drug is mentioned
+        # 4. Interaction-aware dosage_info response via PharmacyKG DDI edge
         build_all(fetch_live=False)
         store = PharmacyMemoryStore()
         store.preload()
-        store.drugs_cache["apixaban"]["warnings"] = "Factor Xa anticoagulant. Watch for unusual bruising."
-        store.drugs_cache["apixaban"]["interactions"] = "Avoid NSAIDs such as ibuprofen or naproxen, which increase bleeding risk."
         _, dos_dec = process_caller_request("How should I take my apixaban and can I take ibuprofen with it?", "P-101", store)
         self.assertEqual(dos_dec.action, "dosage_info")
         self.assertIn("ibuprofen", dos_dec.response_text.lower())
@@ -541,8 +577,8 @@ class TestRxVoiceCore(unittest.TestCase):
         import io
         import wave
         from unittest.mock import patch
-        from rxvoice.build_data import FALLBACK_DRUGS, PHONETIC_LEXICON, _clean_fda_warning
         from rxvoice.gradium_bridge import GradiumBridge, check_critical_tokens
+        from rxvoice.kg_builder import _clean_fda_warning
         from rxvoice.memory_store import PharmacyMemoryStore
         from rxvoice.safety_gate import (
             clean_disfluencies,
@@ -588,7 +624,7 @@ class TestRxVoiceCore(unittest.TestCase):
             "refill",
         )
 
-        # 5. Brand-aware _filter_negated_drugs, dosage_info negation, and "with <out-of-formulary drug>"
+        # 5. Brand-aware _filter_negated_drugs, dosage_info negation, and naproxen DDI via PharmacyKG
         build_all(fetch_live=False)
         store = PharmacyMemoryStore()
         store.preload()
@@ -601,23 +637,27 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(neg_dos.action, "dosage_info")
         self.assertIn("bleeding risk", neg_dos.response_text.lower())
 
-        store.drugs_cache["apixaban"]["warnings"] = "Factor Xa anticoagulant. Watch for unusual bruising."
-        store.drugs_cache["apixaban"]["interactions"] = "Avoid NSAIDs such as ibuprofen or naproxen, which increase bleeding risk."
         _, nap_dos = process_caller_request("Can I take apixaban with naproxen?", "P-101", store)
         self.assertEqual(nap_dos.action, "dosage_info")
         self.assertIn("naproxen", nap_dos.response_text.lower())
 
-        # 6. celecoxib & citalopram in FALLBACK_DRUGS/PHONETIC_LEXICON; no brand/generic self-collision + LASA check
-        self.assertIn("celecoxib", FALLBACK_DRUGS)
-        self.assertIn("citalopram", FALLBACK_DRUGS)
-        self.assertIn("celecoxib", PHONETIC_LEXICON)
-        self.assertIn("citalopram", PHONETIC_LEXICON)
-        known = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
-        _, cel_drugs = resolve_drugs("Please refill my Celebrex", known, brand_to_generic=store.brand_to_generic)
+        # 6. celecoxib & citalopram in PharmacyKG + phonetic lexicon; no brand/generic self-collision + LASA check
+        lex = store.kg.get_phonetic_lexicon()
+        self.assertIn("celecoxib", store.kg.drugs)
+        self.assertIn("citalopram", store.kg.drugs)
+        self.assertIn("celecoxib", lex)
+        self.assertIn("citalopram", lex)
+        known = store.kg.all_known_drugs()
+        _, cel_drugs = resolve_drugs("Please refill my Celebrex", known, brand_to_generic=store.kg.brand_to_drug)
         self.assertEqual(cel_drugs, ["celecoxib"])
-        store.patients["P-103"].prescriptions.append(
-            {"rx_id": "RX-7777", "patient_id": "P-103", "drug_name": "citalopram", "strength": "20 mg", "sig": "PO QD", "refills_remaining": 1, "status": "active", "last_filled": "2026-11-01"}
+        import sqlite3
+        conn = sqlite3.connect(store.db_path)
+        conn.execute(
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-7777', 'P-103', 'citalopram', '20 mg', 'PO QD', 1, 'active', date('now', '-28 days'), 30)"
         )
+        conn.commit()
+        conn.close()
         _, cel_lasa = process_caller_request("Please refill my Celebrex", "P-103", store)
         self.assertEqual(cel_lasa.action, "lasa_disambiguate")
 
@@ -692,6 +732,167 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertFalse(res_c.retried_with_phonetics)
         self.assertEqual(res_c.wav_bytes, dummy_wav + b"\x01")
         self.assertEqual(res_c.roundtrip_transcript, "ibuprofen only")
+
+    def test_pharmacy_kg_counts_and_artifact_size(self):
+        from rxvoice.knowledge_graph import DEFAULT_KG_PATH, PharmacyKG
+
+        self.assertTrue(DEFAULT_KG_PATH.exists())
+        self.assertLess(DEFAULT_KG_PATH.stat().st_size, 100_000, "pharmacy_kg.json must be < 100 KB")
+
+        kg = PharmacyKG.load(DEFAULT_KG_PATH)
+        self.assertGreaterEqual(len(kg.drugs), 70)
+        self.assertGreaterEqual(len(kg.brands), 100)
+        self.assertGreaterEqual(len(kg.pharm_classes), 30)
+        self.assertGreaterEqual(len(kg.allergy_groups), 18)
+        self.assertGreaterEqual(kg.raw_ddi_count, 50)
+        self.assertGreaterEqual(kg.raw_lasa_count, 50)
+        self.assertEqual(kg.get_drug_meta("oxycodone").get("dea_schedule"), "C-II")
+        self.assertEqual(kg.get_drug_meta("morphine sulfate").get("dea_schedule"), "C-II")
+        self.assertEqual(kg.get_drug_meta("alprazolam").get("dea_schedule"), "C-IV")
+        self.assertEqual(kg.get_drug_meta("pregabalin").get("dea_schedule"), "C-V")
+        self.assertIsNone(kg.get_drug_meta("apixaban").get("dea_schedule"))
+
+    def test_pharmacy_kg_allergy_cross_reactivity_and_sulfa_safety(self):
+        from rxvoice.knowledge_graph import PharmacyKG
+
+        kg = PharmacyKG.load()
+
+        # Penicillin / Amoxicillin cross-reactivity (including combination drug ingredient decomposition)
+        c1 = kg.check_allergy_conflict("Amoxicillin", "ampicillin")
+        self.assertIsNotNone(c1)
+        self.assertEqual(c1.matched_group, "beta_lactam_penicillin")
+
+        c2 = kg.check_allergy_conflict("Amoxicillin", "amoxicillin-clavulanate")
+        self.assertIsNotNone(c2)
+        self.assertEqual(c2.via_ingredient, "amoxicillin")
+
+        c3 = kg.check_allergy_conflict("Penicillin", "amoxicillin-clavulanate")
+        self.assertIsNotNone(c3)
+        self.assertEqual(c3.matched_group, "beta_lactam_penicillin")
+        self.assertEqual(c3.via_ingredient, "amoxicillin")
+
+        # NSAID cross-reactivity
+        c4 = kg.check_allergy_conflict("Ibuprofen", "celecoxib")
+        self.assertIsNotNone(c4)
+        self.assertEqual(c4.matched_group, "nsaid")
+
+        # Sulfa antibacterial blocks sulfamethoxazole & Bactrim, NEVER sulfates or non-antibiotic sulfonamides
+        self.assertIsNotNone(kg.check_allergy_conflict("Sulfa", "sulfamethoxazole"))
+        self.assertIsNotNone(kg.check_allergy_conflict("Sulfa", "sulfamethoxazole-trimethoprim"))
+        for safe_drug in (
+            "morphine sulfate",
+            "albuterol sulfate",
+            "glipizide",
+            "glyburide",
+            "celecoxib",
+            "furosemide",
+            "hydrochlorothiazide",
+        ):
+            self.assertIsNone(
+                kg.check_allergy_conflict("Sulfa", safe_drug),
+                f"Sulfa allergy must NOT false-positive on {safe_drug}",
+            )
+
+    def test_pharmacy_kg_ddi_accuracy_and_fail_closed(self):
+        from rxvoice.knowledge_graph import PharmacyKG
+        from rxvoice.memory_store import PharmacyMemoryStore
+        from rxvoice.safety_gate import process_caller_request
+
+        kg = PharmacyKG.load()
+
+        # Verified DDI edges
+        e1 = kg.check_interaction("apixaban", "ibuprofen")
+        self.assertIsNotNone(e1)
+        self.assertEqual(e1.severity, "major")
+
+        e2 = kg.check_interaction("prednisone", "ibuprofen")
+        self.assertIsNotNone(e2)
+        self.assertEqual(e2.severity, "major")
+        self.assertIn("ulcer", e2.guidance.lower())
+
+        # Fail-closed invariant: apixaban + acetaminophen has NO DDI edge
+        self.assertIsNone(kg.check_interaction("apixaban", "acetaminophen"))
+        self.assertIsNone(kg.check_interaction("Eliquis", "Tylenol"))
+
+        # End-to-end dosage_info fail-closed check (never recites unrelated NSAID warning)
+        build_all(fetch_live=False)
+        store = PharmacyMemoryStore()
+        store.preload()
+        _, dec = process_caller_request("Can I take Tylenol with my apixaban?", "P-101", store)
+        self.assertEqual(dec.action, "dosage_info")
+        self.assertIn("do not have verified interaction data", dec.response_text.lower())
+        self.assertIn("pharmacist", dec.response_text.lower())
+        self.assertNotIn("nsaid", dec.response_text.lower())
+
+    def test_pharmacy_kg_layman_context_guard_and_resolve_term(self):
+        from rxvoice.knowledge_graph import PharmacyKG
+
+        kg = PharmacyKG.load()
+        p102_drugs = ["hydroxyzine", "amoxicillin-clavulanate"]
+
+        # Layman context guard: declaring an allergy must NOT resolve hydroxyzine
+        self.assertIsNone(
+            kg.resolve_layman_drugs("Refill my prescription, I have a penicillin allergy", p102_drugs)
+        )
+        self.assertIsNone(
+            kg.resolve_layman_drugs("I am allergic to penicillin", p102_drugs)
+        )
+        # Asking for allergy medication DOES resolve hydroxyzine
+        self.assertEqual(
+            kg.resolve_layman_drugs("Refill my allergy medicine", p102_drugs),
+            "hydroxyzine",
+        )
+        self.assertEqual(
+            kg.resolve_layman_drugs("I need a refill for my allergies", p102_drugs),
+            "hydroxyzine",
+        )
+
+        # resolve_term: exact, whitespace-collapsed, typo resolution, and LASA fuzzy-veto
+        self.assertEqual(kg.resolve_term("Eliquis"), ("resolved", ["apixaban"]))
+        self.assertEqual(kg.resolve_term("a pix a ban"), ("resolved", ["apixaban"]))
+        status_lasa, cands_lasa = kg.resolve_term("prednison")
+        self.assertEqual(status_lasa, "ambiguous_lasa")
+        self.assertIn("prednisone", cands_lasa)
+
+    def test_pharmacy_kg_ddi_adapters_and_latency_sla(self):
+        import tempfile
+        import time
+        from rxvoice.kg_builder import CompendiumDDIAdapter, DDInterAdapter
+        from rxvoice.knowledge_graph import PharmacyKG
+
+        kg = PharmacyKG.load()
+
+        # CompendiumDDIAdapter raises explicit NotImplementedError
+        with self.assertRaises(NotImplementedError):
+            CompendiumDDIAdapter().load_edges(set(kg.drugs.keys()), set(kg.pharm_classes.keys()))
+
+        # DDInterAdapter parses Major/Moderate rows and skips Minor / unknown / apixaban+acetaminophen
+        with tempfile.TemporaryDirectory() as tmp:
+            csv_path = Path(tmp) / "ddinter_downloads_code_A.csv"
+            csv_path.write_text(
+                "DDInterID_A,Drug_A,DDInterID_B,Drug_B,Level\n"
+                "1,metformin,2,ciprofloxacin,Moderate\n"
+                "3,apixaban,4,acetaminophen,Minor\n"
+                "5,apixaban,6,acetaminophen,Major\n",
+                encoding="utf-8",
+            )
+            edges = DDInterAdapter(Path(tmp), kg.brand_to_drug).load_edges(
+                set(kg.drugs.keys()), set(kg.pharm_classes.keys())
+            )
+            self.assertEqual(len(edges), 1)
+            self.assertEqual((edges[0]["a"], edges[0]["b"]), ("ciprofloxacin", "metformin"))
+            self.assertEqual(edges[0]["source"], "DDInter")
+
+        # Latency SLA: 1,000 combined KG queries must average < 1.0 ms per query
+        t0 = time.perf_counter()
+        for _ in range(1000):
+            kg.canonicalize("Eliquis")
+            kg.check_allergy_conflict("Penicillin", "amoxicillin-clavulanate")
+            kg.check_interaction("apixaban", "ibuprofen")
+            kg.get_lasa_neighbors("hydralazine")
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        avg_ms = elapsed_ms / 1000.0
+        self.assertLess(avg_ms, 1.0, f"Average combined KG query latency {avg_ms:.4f} ms exceeded 1.0 ms SLA")
 
 
 if __name__ == "__main__":

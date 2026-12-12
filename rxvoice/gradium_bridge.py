@@ -1,11 +1,14 @@
 """
 gradium_bridge.py
 Clean wrapper around Gradium TTS & STT for RxVoice:
-- TTS via REST (/post/speech/tts) matching TensorTonic's starter.py
-- STT via GradiumClient WebSocket stream (with WAV chunking)
-- Layer 4 Round-Trip Verification: transcribes generated TTS audio and checks
-  critical clinical keywords, falling back to phonetic respelling on mismatch.
+- TTS via REST (/post/speech/tts) and WebSocket streaming (tts_stream_wav)
+- STT via GradiumClient WebSocket stream (with WAV chunking & keyword boosting)
+- Layer 4 Round-Trip Verification with 6 typed verifiers (Date, Emergency/Phone,
+  Rx-ID, Atomic Decimal & Unit-Bound Dose, LASA Hard-Reject, Multi-Word),
+  audio sanity gate, dual sync/async_audit verify_mode, and HIPAA disk-cache toggle.
 """
+
+from __future__ import annotations
 
 import asyncio
 import difflib
@@ -14,16 +17,18 @@ import io
 import os
 import re
 import struct
+import threading
 import time
 import wave
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 import requests
 
+from .knowledge_graph import DEFAULT_KG_PATH, PharmacyKG, _phonetic_key
 from .normalizer import ClinicalNormalizer
-from .safety_gate import _phonetic_key
 
 API_BASE = "https://api.gradium.ai/api"
 
@@ -37,6 +42,8 @@ class SynthesisResult:
     layer4_passed: bool
     retried_with_phonetics: bool
     duration_sec: float
+    ttfa_ms: float = 0.0
+    normalize_ms: float = 0.0
 
 
 def wav_duration_seconds(wav_bytes: bytes) -> float:
@@ -47,6 +54,21 @@ def wav_duration_seconds(wav_bytes: bytes) -> float:
             return frames / float(rate) if rate else 0.0
     except Exception:
         return 0.0
+
+
+def _audio_sanity_ok(duration_sec: float, spoken_text: str) -> bool:
+    """Enforce minimum duration and guard against severe TTS truncation."""
+    if duration_sec < 0.3:
+        return False
+    # Count substantive space-delimited words (alnum len >= 2) so hyphenated phonetics
+    # ("uh-pik-suh-ban") and comma-paced single digits/letters ("R X, 4, 0, 9, 2")
+    # do not inflate the truncation word count.
+    word_count = sum(
+        1 for tok in spoken_text.split() if len(re.sub(r"[^A-Za-z0-9]", "", tok)) >= 2
+    )
+    if word_count >= 6 and duration_sec < word_count * 0.12:
+        return False
+    return True
 
 
 def _patch_wav_header(wav_bytes: bytes) -> bytes:
@@ -79,10 +101,10 @@ def extract_wav_pcm(wav_bytes: bytes, target_rate: int = 24000) -> Tuple[bytes, 
     return pcm, target_rate
 
 
-_NUM_WORDS = {
-    "0": "zero", "1": "one", "2": "two", "3": "three", "4": "four",
-    "5": "five", "6": "six", "7": "seven", "8": "eight", "9": "nine",
-    "10": "ten", "11": "eleven", "12": "twelve",
+_SPOKEN_NUMBER_WORDS = {
+    "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+    "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+    "ten": "10", "eleven": "11", "twelve": "12",
 }
 
 _SPOKEN_SINGLE_DIGITS = {
@@ -91,15 +113,68 @@ _SPOKEN_SINGLE_DIGITS = {
 }
 _SPOKEN_DIGIT_WORD_RE = r"(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)"
 _SPOKEN_DIGIT_STRICT_RE = r"(?:zero|one|two|three|four|five|six|seven|eight|nine)"
+_SPOKEN_WHOLE_RE = r"(?:\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)"
+_SPOKEN_FRAC_UNIT_RE = r"(?:\d|zero|oh|one|two|three|four|five|six|seven|eight|nine)"
+
+# Strictly disjoint canonical unit families for Verifier 4 (Atomic Decimal & Unit-Bound Dose)
+_UNIT_FAMILY_REGEX = {
+    "mg": r"(?:milligrams?|mg)\b",
+    "mcg": r"(?:micrograms?|mcg)\b",
+    "ug": r"(?:micrograms?|mcg)\b",
+    "g": r"(?:grams?|g)\b",
+    "ml": r"(?:milliliters?|ml)\b",
+    "cc": r"(?:milliliters?|ml)\b",
+    "l": r"(?:liters?|l)\b",
+    "u": r"units?\b",
+    "unit": r"units?\b",
+    "units": r"units?\b",
+    "iu": r"(?:international\s+units?|iu)\b",
+    "meq": r"(?:milliequivalents?|meq)\b",
+    "%": r"(?:percent\b|%)",
+    "percent": r"(?:percent\b|%)",
+}
+
+_DATE_ISO_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
+_DATE_MDY_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
+_RX_ID_RE = re.compile(r"^([a-z]{2,5})-(\d{3,10})$")
+_DOSE_ITEM_RE = re.compile(
+    r"(?:\b(\d+(?:\.\d+)?)|\B(\.\d+))(?:\s*(mg|mcg|ug|g|ml|cc|l|iu|meq|units?|u|percent)\b|\s*(%))?",
+    re.IGNORECASE,
+)
 
 _CACHED_LEXICON: Optional[dict] = None
 
 
-def _get_phonetic_lexicon() -> dict:
+def _get_phonetic_lexicon(kg: Optional[PharmacyKG] = None) -> dict:
+    if kg is not None:
+        return kg.get_phonetic_lexicon()
     global _CACHED_LEXICON
     if _CACHED_LEXICON is None:
         _CACHED_LEXICON = ClinicalNormalizer().phonetic_lexicon
     return _CACHED_LEXICON
+
+
+def _build_decimal_norm(low: str) -> str:
+    """Normalize spoken decimals ('zero point five', '0 point 1 2 5') and number words ('one'..'twelve')."""
+    def _repl_decimal(m: re.Match) -> str:
+        whole_raw = m.group(1)
+        whole = _SPOKEN_NUMBER_WORDS.get(whole_raw, whole_raw)
+        frac_tokens = re.findall(r"\d|[a-z]+", m.group(2))
+        frac = "".join(_SPOKEN_SINGLE_DIGITS.get(ft, ft) for ft in frac_tokens)
+        return f"{whole}.{frac}"
+
+    out = re.sub(
+        rf"\b({_SPOKEN_WHOLE_RE})\s+point\s+({_SPOKEN_FRAC_UNIT_RE}(?:[\s-]+{_SPOKEN_FRAC_UNIT_RE})*)\b",
+        _repl_decimal,
+        low,
+    )
+    num_words_re = "|".join(_SPOKEN_NUMBER_WORDS.keys())
+    out = re.sub(
+        rf"\b({num_words_re})\b",
+        lambda m: _SPOKEN_NUMBER_WORDS[m.group(1)],
+        out,
+    )
+    return out
 
 
 def _matches_fuzzy_or_phonetic(
@@ -121,14 +196,129 @@ def _matches_fuzzy_or_phonetic(
     return False
 
 
-def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tuple[bool, List[str]]:
-    """Verify every critical token (drug name, digits, strength) survived TTS -> STT."""
+def _verify_date_token(t: str, low: str, decimal_norm: str, compact: str, compact_space: str) -> bool:
+    m_iso = _DATE_ISO_RE.match(t)
+    m_mdy = _DATE_MDY_RE.match(t)
+    if m_iso:
+        year, month, day = int(m_iso.group(1)), int(m_iso.group(2)), int(m_iso.group(3))
+    elif m_mdy:
+        month, day, year = int(m_mdy.group(1)), int(m_mdy.group(2)), int(m_mdy.group(3))
+    else:
+        return False
+    try:
+        dt = datetime(year, month, day)
+    except ValueError:
+        return t in low
+    month_name = dt.strftime("%B").lower()
+    day_re = rf"(?<!\d){dt.day}(?:st|nd|rd|th)?(?!\d)"
+    year_re = rf"(?<!\d){dt.year}(?!\d)"
+    month_ok = month_name in low or month_name in decimal_norm
+    day_ok = any(re.search(day_re, v) for v in (decimal_norm, compact_space, compact))
+    year_ok = any(re.search(year_re, v) for v in (decimal_norm, compact_space, compact))
+    return (month_ok and day_ok and year_ok) or (t in low)
+
+
+def _verify_rx_id_token(
+    prefix: str,
+    digits: str,
+    low: str,
+    compact: str,
+    compact_space: str,
+    compact_id: str = "",
+) -> bool:
+    digit_re = rf"(?<!\d){re.escape(digits)}(?!\d)"
+    digits_ok = bool(
+        re.search(digit_re, compact)
+        or re.search(digit_re, compact_space)
+        or (compact_id and re.search(digit_re, compact_id))
+    )
+    if not digits_ok:
+        return False
+
+    spaced_prefix = r"[\s,.-]+".join(re.escape(ch) for ch in prefix)
+    prefix_ok = bool(
+        re.search(rf"\b{re.escape(prefix)}(?:\b|\d)", low)
+        or re.search(rf"\b{re.escape(prefix)}(?:\b|\d)", compact)
+        or re.search(rf"\b{spaced_prefix}\b", low)
+    )
+    if not prefix_ok and prefix == "rx":
+        prefix_ok = bool(re.search(r"\b(?:are\s+x|our\s+x|are\s+ex|our\s+ex|r\s+ex)\b", low))
+    return prefix_ok
+
+
+def _canonicalize_ismp_number(num_str: str) -> str:
+    """Mirror ClinicalNormalizer Pass 5 ISMP cleanup: '.5' -> '0.5', '5.0' -> '5', '2.50' -> '2.5'."""
+    s = num_str.strip()
+    if s.startswith("."):
+        s = "0" + s
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
+def _phrase_present(phrase: str, low: str, words_set: set) -> bool:
+    """Exact word-boundary presence check supporting single-word, hyphenated, and multi-word terms."""
+    if not phrase:
+        return False
+    if " " not in phrase and "-" not in phrase:
+        return phrase in words_set
+    return bool(re.search(rf"\b{re.escape(phrase)}\b", low))
+
+
+def _verify_dose_or_numeric_token(
+    t: str,
+    decimal_norm: str,
+    compact: str,
+    compact_space: str,
+    compact_id: str = "",
+) -> bool:
+    t_norm = t.replace("\u00b5g", "mcg").replace("\u03bcg", "mcg")
+    matches = list(_DOSE_ITEM_RE.finditer(t_norm))
+    if not matches:
+        return False
+    for m in matches:
+        raw_num = m.group(1) or m.group(2)
+        if not raw_num:
+            return False
+        num_str = _canonicalize_ismp_number(raw_num)
+        unit_str = (m.group(3) or m.group(4) or "").lower().strip()
+        if unit_str:
+            unit_re = _UNIT_FAMILY_REGEX.get(unit_str)
+            if not unit_re:
+                return False
+            pat = rf"(?<!\d){re.escape(num_str)}(?!\d)(?:\s+(?:[a-z]+\s+){{0,2}}|\s*){unit_re}"
+            if not re.search(pat, decimal_norm):
+                return False
+        else:
+            num_pat = rf"(?<!\d){re.escape(num_str)}(?!\d)"
+            if "." in num_str:
+                if not re.search(num_pat, decimal_norm):
+                    return False
+            else:
+                if not (
+                    re.search(num_pat, decimal_norm)
+                    or re.search(num_pat, compact)
+                    or re.search(num_pat, compact_space)
+                    or (len(num_str) >= 4 and compact_id and re.search(num_pat, compact_id))
+                ):
+                    return False
+    return True
+
+
+def check_critical_tokens(
+    roundtrip_text: str,
+    critical_tokens: List[str],
+    kg: Optional[PharmacyKG] = None,
+) -> Tuple[bool, List[str]]:
+    """Verify every critical token survived TTS -> STT using 6 typed clinical verifiers."""
     if not critical_tokens:
         return True, []
     low = roundtrip_text.lower()
 
-    # (a) Convert consecutive spoken single-digit words -> digit strings
-    # e.g. "four, zero, nine, two" -> "4092", "zero point one two five" -> "0 point 125"
+    # View 1: decimal_norm (canonical decimals + spoken number words -> digits)
+    decimal_norm = _build_decimal_norm(low)
+
+    # Spoken single-digit runs for compact views (e.g. "four, zero, nine, two" -> "4092")
     spoken_digits = re.sub(
         rf"\b({_SPOKEN_DIGIT_WORD_RE}(?:[\s,-]+{_SPOKEN_DIGIT_WORD_RE})+)\b",
         lambda m: "".join(_SPOKEN_SINGLE_DIGITS[w] for w in re.findall(r"[a-z]+", m.group(1))),
@@ -140,53 +330,128 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
         spoken_digits,
     )
 
-    # (b) Collapse ONLY single-digit runs separated by [\s,-]+ (never merges multi-digit "12, 2026")
+    # View 2: compact (collapses single-digit runs separated by [\s,-]+)
     compact = re.sub(
         r"(?<!\d)(\d(?:[\s,-]+\d)+)(?!\d)",
         lambda m: re.sub(r"[\s,-]+", "", m.group(1)),
         spoken_digits,
     )
-    # Also keep a space-only collapsed view so comma-grouped phone numbers ("4 1 5, 5 5 5, 0 1 4 2")
-    # preserve their area-code boundary ("415, 555, 0142")
+    # View 3: compact_space (collapses space-only single-digit runs, preserving commas)
     compact_space = re.sub(
         r"(?<!\d)(\d(?:\s+\d)+)(?!\d)",
         lambda m: re.sub(r"\s+", "", m.group(1)),
         spoken_digits,
     )
+    # View 4: compact_id (used strictly for >=7-digit phones, Rx-IDs, and >=4-digit bare IDs;
+    # collapses STT-chunked multi-digit runs like "4, 092", "40-92", "(415) 555-0142" while
+    # never crossing calendar date boundaries or words, and never used for doses/decimals/<4-digit counts)
+    date_guarded = re.sub(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december)"
+        r"\s+(\d{1,2})\s*,\s*(\d{4})\b",
+        r"\1 \2 year \3",
+        spoken_digits,
+    )
+    phone_unwrapped = re.sub(r"\((\d{3})\)\s*", r"\1-", date_guarded)
+    compact_id = re.sub(
+        r"(?<!\d)(\d+(?:[\s,-]+\d+)+)(?!\d)",
+        lambda m: re.sub(r"[\s,-]+", "", m.group(1)),
+        phone_unwrapped,
+    )
 
-    words = re.findall(r"[a-zA-Z]+", low)
+    words = re.findall(r"[a-z]+", low)
+    words_set = set(words)
     joined_candidates = list(words)
     for n in (2, 3, 4, 5):
         for i in range(len(words) - n + 1):
             joined_candidates.append("".join(words[i : i + n]))
     candidate_pkeys = {_phonetic_key(w) for w in joined_candidates if len(w) >= 3}
-    lexicon = _get_phonetic_lexicon()
+    lexicon = _get_phonetic_lexicon(kg=kg)
 
-    missing = []
+    missing: List[str] = []
     for tok in critical_tokens:
         t = tok.lower().strip()
         if not t:
             continue
-        # Extract numeric parts (supports multi-number tokens like "875 mg/125 mg" and spoken words like "one")
-        digit_groups = re.findall(r"\d+", t)
-        if digit_groups:
-            all_digits_ok = all(
-                re.search(rf"(?<!\d){re.escape(d)}(?!\d)", compact)
-                or re.search(rf"(?<!\d){re.escape(d)}(?!\d)", compact_space)
-                or (d in _NUM_WORDS and re.search(rf"\b{_NUM_WORDS[d]}\b", low))
-                for d in digit_groups
-            )
-            if all_digits_ok:
+
+        # Verifier 1: Date Verifier (MUST run before Emergency/Phone so ISO dates aren't phone numbers)
+        if _DATE_ISO_RE.match(t) or _DATE_MDY_RE.match(t):
+            if not _verify_date_token(t, low, decimal_norm, compact, compact_space):
+                missing.append(tok)
+            continue
+
+        # Verifier 2: Emergency / Phone Verifier
+        digits_only = re.sub(r"\D", "", t)
+        has_letters = bool(re.search(r"[a-z]", t))
+        if t in ("911", "988"):
+            if not re.search(rf"(?<!\d){re.escape(digits_only)}(?!\d)", compact):
+                missing.append(tok)
+            continue
+        if not has_letters and len(digits_only) >= 7:
+            digit_pat = rf"(?<!\d){re.escape(digits_only)}(?!\d)"
+            if not (re.search(digit_pat, compact) or re.search(digit_pat, compact_id)):
+                missing.append(tok)
+            continue
+
+        # Verifier 3: Alphanumeric Rx-ID Verifier
+        rx_m = _RX_ID_RE.match(t)
+        if rx_m:
+            if not _verify_rx_id_token(rx_m.group(1), rx_m.group(2), low, compact, compact_space, compact_id):
+                missing.append(tok)
+            continue
+
+        # Verifier 4: Atomic Decimal & Unit-Bound Dose Verifier
+        if re.search(r"\d", t):
+            if not _verify_dose_or_numeric_token(t, decimal_norm, compact, compact_space, compact_id):
+                missing.append(tok)
+            continue
+
+        # Verifier 5: LASA-Aware Drug Verifier (runs BEFORE Verifier 6 so multi-word LASA drugs
+        # like "morphine sulfate" or "insulin lispro" always enforce LASA hard-reject)
+        lasa_twins = (
+            {e.other.lower() for e in kg.get_lasa_neighbors(t) if e.other}
+            if kg is not None
+            else set()
+        )
+        full_clean = re.sub(r"[^a-z]", "", t)
+        full_phonetic = lexicon.get(t)
+        full_phonetic_clean = re.sub(r"[^a-z]", "", full_phonetic.lower()) if full_phonetic else ""
+
+        if lasa_twins:
+            target_exact = _phrase_present(t, low, words_set) or (full_clean in words_set)
+            # Hard Reject: if any LASA twin (single-word or multi-word) appears while target does NOT -> FAIL
+            if not target_exact and any(_phrase_present(twin, low, words_set) for twin in lasa_twins):
+                missing.append(tok)
+                continue
+            if target_exact:
+                continue
+            # Exact phonetic lexicon respelling match
+            if full_phonetic and (
+                full_phonetic.lower() in low or full_phonetic_clean in joined_candidates
+            ):
+                continue
+            # Strict margin: best_score(cand, target) >= 0.85 AND > max(best_score(cand, twin)) + 0.05
+            twin_cleans = [re.sub(r"[^a-z]", "", tw) for tw in lasa_twins if re.sub(r"[^a-z]", "", tw)]
+            margin_ok = False
+            for cand in joined_candidates:
+                t_score = difflib.SequenceMatcher(None, cand, full_clean).ratio()
+                if t_score >= 0.85:
+                    max_twin = max(
+                        (difflib.SequenceMatcher(None, cand, tc).ratio() for tc in twin_cleans),
+                        default=0.0,
+                    )
+                    if t_score > max_twin + 0.05:
+                        margin_ok = True
+                        break
+            if margin_ok:
                 continue
             missing.append(tok)
             continue
-        if t in low or t in compact:
-            continue
 
-        # (c) Multi-word non-numeric tokens (e.g. "no known drug allergies", "by mouth"):
-        # require ALL significant words (len >= 2) to match or fuzzy-match >= 0.80 individually
+        # Verifier 6: Multi-Word Non-Numeric Verifier (space-separated non-LASA phrases)
         space_parts = re.findall(r"[a-z]+", t)
         if " " in t and len(space_parts) >= 2:
+            if t in low or t in compact:
+                continue
             sig_words = [w for w in space_parts if len(w) >= 2] or space_parts
             if all(
                 any(
@@ -199,12 +464,13 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
             missing.append(tok)
             continue
 
-        # (d) Single-word or hyphenated drug names: full lexicon lookup + per-part verification
-        full_clean = re.sub(r"[^a-z]", "", t)
+        # Non-LASA drug or general single-word token
+        if t in low or t in compact:
+            continue
+
         full_targets = [full_clean] if full_clean else []
-        full_phonetic = lexicon.get(t)
-        if full_phonetic:
-            full_targets.append(re.sub(r"[^a-z]", "", full_phonetic.lower()))
+        if full_phonetic_clean:
+            full_targets.append(full_phonetic_clean)
 
         if full_targets and _matches_fuzzy_or_phonetic(full_targets, joined_candidates, candidate_pkeys):
             continue
@@ -233,14 +499,42 @@ def check_critical_tokens(roundtrip_text: str, critical_tokens: List[str]) -> Tu
 
 
 class GradiumBridge:
-    def __init__(self, api_key: Optional[str] = None, language: str = "en", cache_dir: Optional[Path] = None):
+    def __init__(
+        self,
+        api_key: Optional[str] = None,
+        language: str = "en",
+        cache_dir: Optional[Path] = None,
+        enable_disk_cache: bool = True,
+        kg: Optional[PharmacyKG] = None,
+    ):
         self.api_key = api_key or os.environ.get("GRADIUM_API_KEY", "")
         self.language = language
         self._voice_cache = {}
         self.last_session_id: Optional[str] = None
-        self.normalizer = ClinicalNormalizer()
-        self.cache_dir = cache_dir or (Path(__file__).resolve().parent.parent / "outputs" / "cache")
-        self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self.enable_disk_cache = bool(enable_disk_cache)
+        if kg is not None:
+            self.kg: Optional[PharmacyKG] = kg
+        elif DEFAULT_KG_PATH.exists():
+            self.kg = PharmacyKG.load(DEFAULT_KG_PATH)
+        else:
+            self.kg = None
+        self.normalizer = ClinicalNormalizer(kg=self.kg)
+        self.cache_dir = Path(cache_dir) if cache_dir is not None else (
+            Path(__file__).resolve().parent.parent / "outputs" / "cache"
+        )
+        if self.enable_disk_cache:
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+        self._verify_lock = threading.Lock()
+        self._verify_threads: List[threading.Thread] = []
+
+    def flush_verify_threads(self, timeout: Optional[float] = None) -> None:
+        """Join all active async_audit verification threads."""
+        with self._verify_lock:
+            threads = list(self._verify_threads)
+            self._verify_threads.clear()
+        for t in threads:
+            if t.is_alive():
+                t.join(timeout=timeout)
 
     def _headers(self) -> dict:
         if not self.api_key:
@@ -266,10 +560,12 @@ class GradiumBridge:
 
     def tts_wav(self, text: str, voice_id: Optional[str] = None, padding_bonus: float = 0.0) -> Tuple[bytes, float]:
         vid = voice_id or self.pick_voice()["uid"]
-        cache_key = hashlib.sha256(f"{vid}|{padding_bonus}|{text}".encode("utf-8")).hexdigest()[:16]
-        cache_path = self.cache_dir / f"tts_{cache_key}.wav"
-        if cache_path.exists():
-            return cache_path.read_bytes(), 0.0
+        cache_path: Optional[Path] = None
+        if self.enable_disk_cache:
+            cache_key = hashlib.sha256(f"{vid}|{padding_bonus}|{text}".encode("utf-8")).hexdigest()[:16]
+            cache_path = self.cache_dir / f"tts_{cache_key}.wav"
+            if cache_path.exists():
+                return cache_path.read_bytes(), 0.0
 
         payload = {
             "voice_id": vid,
@@ -290,7 +586,8 @@ class GradiumBridge:
         resp.raise_for_status()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.last_session_id = resp.headers.get("X-Gradium-Session-Id")
-        cache_path.write_bytes(resp.content)
+        if cache_path is not None:
+            cache_path.write_bytes(resp.content)
         return resp.content, elapsed_ms
 
     async def _stt_async(
@@ -303,7 +600,7 @@ class GradiumBridge:
         import gradium
 
         client = gradium.client.GradiumClient(api_key=self.api_key)
-        pcm_data, sample_rate = extract_wav_pcm(wav_bytes)
+        pcm_data, _ = extract_wav_pcm(wav_bytes)
         input_fmt = "pcm"
 
         # Stream in 3840-byte chunks (80ms frames at 24kHz 16-bit mono)
@@ -352,11 +649,13 @@ class GradiumBridge:
         keywords: Optional[List[str]] = None,
         keyword_boost: float = 2.0,
     ) -> Tuple[str, float]:
-        boost_sig = f"{keyword_boost_id or ''}|{keyword_boost}|{','.join((keywords or [])[:500])}"
-        cache_key = hashlib.sha256(wav_bytes + boost_sig.encode("utf-8")).hexdigest()[:16]
-        cache_path = self.cache_dir / f"stt_{cache_key}.txt"
-        if cache_path.exists():
-            return cache_path.read_text(encoding="utf-8"), 0.0
+        cache_path: Optional[Path] = None
+        if self.enable_disk_cache:
+            boost_sig = f"{keyword_boost_id or ''}|{keyword_boost}|{','.join((keywords or [])[:500])}"
+            cache_key = hashlib.sha256(wav_bytes + boost_sig.encode("utf-8")).hexdigest()[:16]
+            cache_path = self.cache_dir / f"stt_{cache_key}.txt"
+            if cache_path.exists():
+                return cache_path.read_text(encoding="utf-8"), 0.0
 
         t0 = time.perf_counter()
         coro = self._stt_async(
@@ -376,7 +675,8 @@ class GradiumBridge:
         except RuntimeError:
             text = asyncio.run(coro)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        cache_path.write_text(text, encoding="utf-8")
+        if cache_path is not None:
+            cache_path.write_text(text, encoding="utf-8")
         return text, elapsed_ms
 
     async def _tts_stream_async(
@@ -415,10 +715,12 @@ class GradiumBridge:
     ) -> Tuple[bytes, float, float]:
         """Stream TTS via WebSocket and return (wav_bytes, ttfa_ms, total_ms)."""
         vid = voice_id or self.pick_voice()["uid"]
-        cache_key = hashlib.sha256(f"stream|{vid}|{padding_bonus}|{text}".encode("utf-8")).hexdigest()[:16]
-        cache_path = self.cache_dir / f"tts_stream_{cache_key}.wav"
-        if cache_path.exists():
-            return _patch_wav_header(cache_path.read_bytes()), 0.0, 0.0
+        cache_path: Optional[Path] = None
+        if self.enable_disk_cache:
+            cache_key = hashlib.sha256(f"stream|{vid}|{padding_bonus}|{text}".encode("utf-8")).hexdigest()[:16]
+            cache_path = self.cache_dir / f"tts_stream_{cache_key}.wav"
+            if cache_path.exists():
+                return _patch_wav_header(cache_path.read_bytes()), 0.0, 0.0
 
         coro = self._tts_stream_async(text, vid, padding_bonus=padding_bonus)
         try:
@@ -431,8 +733,21 @@ class GradiumBridge:
                 wav_bytes, ttfa_ms, total_ms = loop.run_until_complete(coro)
         except RuntimeError:
             wav_bytes, ttfa_ms, total_ms = asyncio.run(coro)
-        cache_path.write_bytes(wav_bytes)
+        if cache_path is not None:
+            cache_path.write_bytes(wav_bytes)
         return wav_bytes, ttfa_ms, total_ms
+
+    def _synthesize_once(
+        self,
+        spoken_text: str,
+        voice_id: Optional[str],
+        padding_bonus: float,
+        use_streaming: bool,
+    ) -> Tuple[bytes, float, float]:
+        if use_streaming:
+            return self.tts_stream_wav(spoken_text, voice_id=voice_id, padding_bonus=padding_bonus)
+        wav_bytes, total_ms = self.tts_wav(spoken_text, voice_id=voice_id, padding_bonus=padding_bonus)
+        return wav_bytes, 0.0, total_ms
 
     def speak_and_verify(
         self,
@@ -440,13 +755,21 @@ class GradiumBridge:
         critical_tokens: Optional[List[str]] = None,
         out_path: Optional[Path] = None,
         voice_id: Optional[str] = None,
+        use_streaming: bool = False,
+        verify_mode: str = "sync",
+        on_audit_failure: Optional[Callable[[List[str]], None]] = None,
     ) -> SynthesisResult:
         """
-        Normalize text -> synthesize with Gradium TTS -> verify with Gradium STT.
-        If critical tokens are mangled, automatically retry once with targeted phonetic
-        respelling (for missed lexicon drugs) or slower pacing (for missed numbers/IDs),
-        keeping Pass 1 audio if the retry does not improve verification.
+        Normalize text -> synthesize with Gradium TTS (REST or streaming) -> verify with Layer 4 STT.
+
+        verify_mode:
+          - "sync" (default): synchronous TTS -> STT -> check_critical_tokens() -> Pass 2 retry.
+          - "async_audit": returns streamed/REST audio immediately for < 1 s live telephony and
+            runs Layer 4 STT audit on a tracked daemon thread, invoking on_audit_failure on mismatch.
         """
+        if verify_mode not in ("sync", "async_audit"):
+            raise ValueError(f"Unsupported verify_mode: {verify_mode!r}")
+
         tokens = critical_tokens or []
         kw_list: List[str] = []
         seen_kw = set()
@@ -460,10 +783,55 @@ class GradiumBridge:
                         kw_list.append(variant)
         verify_keywords = kw_list[:500] or None
 
+        norm_t0 = time.perf_counter()
         spoken = self.normalizer.normalize(raw_text, use_phonetics=False)
-        wav_bytes, tts_ms = self.tts_wav(spoken, voice_id=voice_id)
+        normalize_ms = (time.perf_counter() - norm_t0) * 1000.0
+        wav_bytes, ttfa_ms, tts_ms = self._synthesize_once(
+            spoken, voice_id=voice_id, padding_bonus=0.0, use_streaming=use_streaming
+        )
+        duration_sec = wav_duration_seconds(wav_bytes)
+        audio_ok = _audio_sanity_ok(duration_sec, spoken)
+
+        if verify_mode == "async_audit":
+            if out_path:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_bytes(wav_bytes)
+
+            def _audit_worker() -> None:
+                try:
+                    rt_text, _ = self.stt_wav(wav_bytes, keywords=verify_keywords)
+                    tokens_ok, missing_toks = check_critical_tokens(rt_text, tokens, kg=self.kg)
+                    if (not tokens_ok or not audio_ok) and on_audit_failure is not None:
+                        failed_items = list(missing_toks)
+                        if not audio_ok:
+                            failed_items.append("audio_sanity_failed")
+                        on_audit_failure(failed_items)
+                except Exception:
+                    if on_audit_failure is not None:
+                        on_audit_failure(["audit_exception"])
+
+            worker = threading.Thread(target=_audit_worker, daemon=True)
+            with self._verify_lock:
+                self._verify_threads = [t for t in self._verify_threads if t.is_alive()]
+                self._verify_threads.append(worker)
+            worker.start()
+
+            return SynthesisResult(
+                wav_bytes=wav_bytes,
+                spoken_text=spoken,
+                tts_ms=tts_ms,
+                roundtrip_transcript="",
+                layer4_passed=audio_ok,
+                retried_with_phonetics=False,
+                duration_sec=duration_sec,
+                ttfa_ms=ttfa_ms,
+                normalize_ms=normalize_ms,
+            )
+
+        # Synchronous verification ("sync")
         rt_text, _ = self.stt_wav(wav_bytes, keywords=verify_keywords)
-        passed, missing = check_critical_tokens(rt_text, tokens)
+        tokens_ok, missing = check_critical_tokens(rt_text, tokens, kg=self.kg)
+        passed = tokens_ok and audio_ok
         retried_with_phonetics = False
 
         if not passed:
@@ -472,27 +840,42 @@ class GradiumBridge:
                 if not re.search(r"\d", m) and m.lower() in self.normalizer.phonetic_lexicon
             ]
             if missing_drugs:
+                retry_norm_t0 = time.perf_counter()
                 retry_spoken = self.normalizer.normalize(
                     raw_text, use_phonetics=True, phonetic_targets=missing_drugs
                 )
+                normalize_ms += (time.perf_counter() - retry_norm_t0) * 1000.0
                 retry_padding = 0.6
             else:
                 retry_spoken = spoken
                 retry_padding = 0.8
 
-            retry_wav, tts_ms_retry = self.tts_wav(
-                retry_spoken, voice_id=voice_id, padding_bonus=retry_padding
+            retry_wav, retry_ttfa, tts_ms_retry = self._synthesize_once(
+                retry_spoken,
+                voice_id=voice_id,
+                padding_bonus=retry_padding,
+                use_streaming=use_streaming,
             )
             tts_ms += tts_ms_retry
+            retry_duration = wav_duration_seconds(retry_wav)
+            retry_audio_ok = _audio_sanity_ok(retry_duration, retry_spoken)
             retry_rt_text, _ = self.stt_wav(retry_wav, keywords=verify_keywords)
-            passed_retry, missing_retry = check_critical_tokens(retry_rt_text, tokens)
+            tokens_retry_ok, missing_retry = check_critical_tokens(retry_rt_text, tokens, kg=self.kg)
+            passed_retry = tokens_retry_ok and retry_audio_ok
 
-            # No-downgrade guard: only replace Pass 1 audio if retry passes or reduces missing tokens
-            if passed_retry or len(missing_retry) < len(missing):
+            # No-downgrade guard: only replace Pass 1 audio if retry passes or improves verification
+            improved = (
+                passed_retry
+                or (retry_audio_ok and len(missing_retry) < len(missing))
+                or (not audio_ok and retry_audio_ok and len(missing_retry) <= len(missing))
+            )
+            if improved:
                 wav_bytes = retry_wav
                 spoken = retry_spoken
                 rt_text = retry_rt_text
                 passed = passed_retry
+                duration_sec = retry_duration
+                ttfa_ms = retry_ttfa
                 retried_with_phonetics = bool(missing_drugs)
 
         if out_path:
@@ -506,5 +889,7 @@ class GradiumBridge:
             roundtrip_transcript=rt_text,
             layer4_passed=passed,
             retried_with_phonetics=retried_with_phonetics,
-            duration_sec=wav_duration_seconds(wav_bytes),
+            duration_sec=duration_sec,
+            ttfa_ms=ttfa_ms,
+            normalize_ms=normalize_ms,
         )
