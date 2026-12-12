@@ -358,8 +358,8 @@ class PharmacyMemoryStore:
         )
         with self._audit_lock:
             self._audit_threads = [th for th in self._audit_threads if th.is_alive()]
+            t.start()
             self._audit_threads.append(t)
-        t.start()
 
     def flush_audit_logs(self, timeout: float = 2.0) -> None:
         """Join pending background audit threads and prune finished ones without holding locks across join."""

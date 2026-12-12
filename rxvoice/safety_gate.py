@@ -37,6 +37,7 @@ from .nlu_extractor import (
     StrengthSpec,
     clean_disfluencies,
     detect_intent,
+    extract_all_strengths,
     extract_requested_strength,
     extract_rx_id,
     resolve_drugs,
@@ -150,24 +151,42 @@ def normalize_strength_to_mg(value: float, unit: str) -> Optional[Tuple[float, s
     return None
 
 
-def _strengths_match(requested: StrengthSpec, rx_strength_str: str) -> Optional[bool]:
-    """Compare requested StrengthSpec against profile strength string via unit normalization.
+def _single_strengths_equal(a: StrengthSpec, b: StrengthSpec) -> Optional[bool]:
+    a_norm = normalize_strength_to_mg(a.value, a.unit)
+    b_norm = normalize_strength_to_mg(b.value, b.unit)
+    if a_norm is None or b_norm is None:
+        return None
+    if a_norm[1] != b_norm[1]:
+        return False
+    return math.isclose(a_norm[0], b_norm[0], rel_tol=1e-3)
+
+
+def _strengths_match(
+    requested: StrengthSpec,
+    rx_strength_str: str,
+    raw_transcript: str = "",
+) -> Optional[bool]:
+    """Compare requested StrengthSpec (and any combo components) against profile strength string.
 
     Returns True if compatible and equal within rel_tol=1e-3, False if both parse and disagree,
     or None if either side cannot be parsed.
     """
-    req_norm = normalize_strength_to_mg(requested.value, requested.unit)
-    if req_norm is None:
+    rx_specs = extract_all_strengths(rx_strength_str or "")
+    if not rx_specs:
         return None
-    rx_spec = extract_requested_strength(rx_strength_str or "")
-    if rx_spec is None:
-        return None
-    rx_norm = normalize_strength_to_mg(rx_spec.value, rx_spec.unit)
-    if rx_norm is None:
-        return None
-    if req_norm[1] != rx_norm[1]:
-        return False
-    return math.isclose(req_norm[0], rx_norm[0], rel_tol=1e-3)
+
+    # Combination Rx (e.g. "875 mg/125 mg"): if caller stated 2+ components, verify all of them;
+    # if caller stated only 1 component (e.g. "875 mg"), compare against the primary component.
+    if len(rx_specs) >= 2 and raw_transcript:
+        spoken_specs = extract_all_strengths(raw_transcript)
+        if len(spoken_specs) >= len(rx_specs):
+            for sp, rx_sp in zip(spoken_specs, rx_specs):
+                eq = _single_strengths_equal(sp, rx_sp)
+                if eq is not True:
+                    return eq
+            return True
+
+    return _single_strengths_equal(requested, rx_specs[0])
 
 
 def _format_strength(spec: StrengthSpec) -> str:
@@ -896,7 +915,12 @@ def _process_caller_request_core(
                 strength_hits = [
                     r
                     for r in active_matches
-                    if _strengths_match(frame.requested_strength, r.get("strength", "")) is True
+                    if _strengths_match(
+                        frame.requested_strength,
+                        r.get("strength", ""),
+                        raw_transcript=frame.cleaned_text or raw_transcript,
+                    )
+                    is True
                 ]
                 if len(strength_hits) == 1:
                     matched_rx = strength_hits[0]
@@ -922,7 +946,11 @@ def _process_caller_request_core(
 
     # 3e. Dose-Strength Verification (Fixes Bug #2)
     if matched_rx is not None and frame.requested_strength is not None:
-        match_res = _strengths_match(frame.requested_strength, matched_rx.get("strength", ""))
+        match_res = _strengths_match(
+            frame.requested_strength,
+            matched_rx.get("strength", ""),
+            raw_transcript=frame.cleaned_text or raw_transcript,
+        )
         if match_res is False:
             requested_str = _format_strength(frame.requested_strength)
             dec = SafetyDecision(

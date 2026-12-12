@@ -758,6 +758,45 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(d_ok.action, "refill_confirmed")
         self.assertTrue(sess2.authenticated)
 
+    def test_combo_drug_strength_matching_and_telemetry_fallback_reason(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from rxvoice.nlu_extractor import HybridNLUExtractor, NeuralNLUExtractor
+        from rxvoice.telemetry import TurnTelemetry
+
+        # 1. Combination drug ("875 mg/125 mg"): mismatched 2nd component -> clarify_strength
+        self._exec_sql(
+            self.store,
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-8803', 'P-101', 'amoxicillin-clavulanate', '875 mg/125 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30)",
+        )
+        _, d_bad_combo = process_caller_request(
+            "Refill my amoxicillin-clavulanate 875 mg/250 mg", "P-101", self.store
+        )
+        self.assertEqual(d_bad_combo.action, "clarify_strength")
+
+        # Exact dual component or single primary component ("875 mg") matches cleanly
+        _, d_ok_combo = process_caller_request(
+            "Check status of my amoxicillin-clavulanate 875 mg", "P-101", self.store
+        )
+        self.assertEqual(d_ok_combo.action, "status_info")
+        _, d_ok_full = process_caller_request(
+            "Check status of my amoxicillin-clavulanate 875 mg/125 mg", "P-101", self.store
+        )
+        self.assertEqual(d_ok_full.action, "status_info")
+
+        # 2. Thread-local NeuralNLUExtractor.last_fallback_reason populates TurnTelemetry.nlu_fallback_reason
+        neural = NeuralNLUExtractor(nvidia_api_key="k1", gemini_api_key="")
+        hybrid = HybridNLUExtractor(kg=self.store.kg, neural=neural)
+        resp_429 = MagicMock(status_code=429, headers={"Retry-After": "10"})
+        tel = TurnTelemetry(case_id="fallback-reason-check")
+        with patch("requests.Session.post", return_value=resp_429):
+            _, dec = process_caller_request(
+                "Check status of RX-4092", "P-101", self.store, nlu=hybrid, telemetry=tel
+            )
+        self.assertEqual(dec.action, "status_info")
+        self.assertEqual(tel.nlu_source, "deterministic")
+        self.assertEqual(tel.nlu_fallback_reason, "rate_limited")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

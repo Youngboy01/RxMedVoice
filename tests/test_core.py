@@ -4,8 +4,10 @@ Local unit tests for RxVoice deterministic pipeline (data, normalizer, memory, s
 """
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -19,7 +21,25 @@ from rxvoice.normalizer import ClinicalNormalizer
 class TestRxVoiceCore(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls._tmp_dir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        tmp_data = Path(cls._tmp_dir.name)
+        tmp_kg = tmp_data / "pharmacy_kg.json"
+        cls._data_patches = [
+            patch("rxvoice.build_data.DATA_DIR", tmp_data),
+            patch("rxvoice.memory_store.DATA_DIR", tmp_data),
+            patch("rxvoice.knowledge_graph.DEFAULT_KG_PATH", tmp_kg),
+            patch("rxvoice.normalizer.DEFAULT_KG_PATH", tmp_kg),
+            patch("rxvoice.gradium_bridge.DEFAULT_KG_PATH", tmp_kg),
+        ]
+        for p in cls._data_patches:
+            p.start()
         build_all(fetch_live=False)
+
+    @classmethod
+    def tearDownClass(cls):
+        for p in reversed(cls._data_patches):
+            p.stop()
+        cls._tmp_dir.cleanup()
 
     def test_normalizer_rx001_and_rx002(self):
         norm = ClinicalNormalizer()

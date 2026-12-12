@@ -83,12 +83,17 @@ def init_sqlite_db(db_path: Path):
     conn.close()
 
 
-def build_all(fetch_live: bool = False, ddinter_dir: Optional[Path] = None):
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    kg_dict = build_kg(DATA_DIR / "pharmacy_kg.json", fetch_live=fetch_live, ddinter_dir=ddinter_dir)
-    init_sqlite_db(DATA_DIR / "pharmacy.db")
+def build_all(
+    fetch_live: bool = False,
+    ddinter_dir: Optional[Path] = None,
+    data_dir: Optional[Path] = None,
+):
+    target_dir = Path(data_dir) if data_dir is not None else DATA_DIR
+    target_dir.mkdir(parents=True, exist_ok=True)
+    kg_dict = build_kg(target_dir / "pharmacy_kg.json", fetch_live=fetch_live, ddinter_dir=ddinter_dir)
+    init_sqlite_db(target_dir / "pharmacy.db")
     print(
-        f"Built RxVoice data assets in {DATA_DIR} "
+        f"Built RxVoice data assets in {target_dir} "
         f"({len(kg_dict['nodes']['drugs'])} drugs, "
         f"{len(kg_dict['nodes']['brands'])} brands, "
         f"{len(kg_dict['edges']['interacts_with'])} DDIs, "

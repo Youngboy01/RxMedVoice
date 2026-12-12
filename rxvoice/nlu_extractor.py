@@ -431,27 +431,32 @@ def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Opti
     return None
 
 
-def extract_requested_strength(text: str) -> Optional[StrengthSpec]:
-    """Bug #2: Extract normalized StrengthSpec(value, unit) from written/spoken dose expressions."""
+def extract_all_strengths(text: str) -> List[StrengthSpec]:
+    """Extract all normalized StrengthSpec(value, unit) items from written/spoken dose expressions."""
     if not text:
-        return None
+        return []
     # Pre-split stuck drug+number tokens like "apixaban5mg" -> "apixaban 5mg"
     prepped = re.sub(r"(?<=[a-zA-Z])(?=\d)", " ", text)
-    m = _STRENGTH_RE.search(prepped)
-    if not m:
-        return None
-    num_str = m.group(1) or m.group(2)
-    raw_unit = (m.group(3) or m.group(4) or "").lower().strip()
-    canonical_unit = _UNIT_ALIASES.get(raw_unit)
-    if not num_str or not canonical_unit:
-        return None
-    try:
-        val = float(num_str)
-    except ValueError:
-        return None
-    if val <= 0:
-        return None
-    return StrengthSpec(value=val, unit=canonical_unit)
+    specs: List[StrengthSpec] = []
+    for m in _STRENGTH_RE.finditer(prepped):
+        num_str = m.group(1) or m.group(2)
+        raw_unit = (m.group(3) or m.group(4) or "").lower().strip()
+        canonical_unit = _UNIT_ALIASES.get(raw_unit)
+        if not num_str or not canonical_unit:
+            continue
+        try:
+            val = float(num_str)
+        except ValueError:
+            continue
+        if val > 0:
+            specs.append(StrengthSpec(value=val, unit=canonical_unit))
+    return specs
+
+
+def extract_requested_strength(text: str) -> Optional[StrengthSpec]:
+    """Bug #2: Extract primary normalized StrengthSpec(value, unit) from written/spoken dose expressions."""
+    specs = extract_all_strengths(text)
+    return specs[0] if specs else None
 
 
 def _split_clauses(text: str) -> List[str]:
@@ -1008,6 +1013,11 @@ class NeuralNLUExtractor:
             content += f"\nPrior intent: {prior_intent}"
         return content
 
+    @property
+    def last_fallback_reason(self) -> Optional[str]:
+        """Thread-local fallback reason from the most recent extract() call on this thread."""
+        return getattr(self._thread_local, "last_fallback_reason", None)
+
     def _log_fallback(
         self,
         *,
@@ -1019,6 +1029,7 @@ class NeuralNLUExtractor:
         circuit_state: str,
         fallback_to: str,
     ) -> None:
+        self._thread_local.last_fallback_reason = error_type
         _NLU_LOGGER.warning(
             "NLU provider fallback provider=%s model=%s error_type=%s http_status=%s "
             "latency_ms=%.1f circuit_state=%s fallback_to=%s",
@@ -1212,6 +1223,7 @@ class NeuralNLUExtractor:
         prior_intent: Optional[str] = None,
     ) -> Optional[NLUFrame]:
         """Attempt NVIDIA NIM primary, then ALWAYS cascade to Google Gemini if configured."""
+        self._thread_local.last_fallback_reason = None
         user_content = self._build_user_content(raw_transcript, prior_intent)
 
         if self.nvidia_api_key:

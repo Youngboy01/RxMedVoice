@@ -71,6 +71,36 @@ class _ListLogHandler(logging.Handler):
         self.messages.append(self.format(record))
 
 
+_MODULE_TMP_DIR = None
+_MODULE_PATCHES = []
+
+
+def setUpModule() -> None:
+    global _MODULE_TMP_DIR, _MODULE_PATCHES
+    _MODULE_TMP_DIR = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+    tmp_data = Path(_MODULE_TMP_DIR.name)
+    tmp_kg = tmp_data / "pharmacy_kg.json"
+    _MODULE_PATCHES = [
+        patch("rxvoice.build_data.DATA_DIR", tmp_data),
+        patch("rxvoice.memory_store.DATA_DIR", tmp_data),
+        patch("rxvoice.knowledge_graph.DEFAULT_KG_PATH", tmp_kg),
+        patch("rxvoice.normalizer.DEFAULT_KG_PATH", tmp_kg),
+        patch("rxvoice.gradium_bridge.DEFAULT_KG_PATH", tmp_kg),
+        patch.object(sys.modules[__name__], "DEFAULT_KG_PATH", tmp_kg),
+    ]
+    for p in _MODULE_PATCHES:
+        p.start()
+    build_all(fetch_live=False)
+
+
+def tearDownModule() -> None:
+    for p in reversed(_MODULE_PATCHES):
+        p.stop()
+    _MODULE_PATCHES.clear()
+    if _MODULE_TMP_DIR is not None:
+        _MODULE_TMP_DIR.cleanup()
+
+
 class TestClinicalNormalizer10Pass(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
