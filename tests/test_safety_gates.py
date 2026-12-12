@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -407,7 +407,7 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(d1.action, "refill_confirmed")
         _, d2 = process_caller_request("Refill my apixaban RX-4092", "P-101", self.store)
         self.assertEqual(d2.action, "blocked_early_refill")
-        expected_eligible = (date.today() + timedelta(days=23)).isoformat()
+        expected_eligible = (datetime.now(timezone.utc).date() + timedelta(days=23)).isoformat()
         self.assertIn(expected_eligible, d2.response_text)
 
         # 2. Non-controlled 75% window (30 days_supply -> 22.5 days): 22 days blocked, 23 days allowed

@@ -28,9 +28,15 @@ sys.path.insert(0, str(ROOT))
 
 from rxvoice.build_data import build_all
 from rxvoice.eval_harness import (
+    DEFAULT_EVAL_CASES,
+    DEFAULT_MULTITURN_CASES,
+    apply_telephony_noise_wav,
+    check_audio_artifacts,
     run_4layer_eval,
     run_ab_passage_benchmark,
+    run_multiturn_eval,
     run_offline_pipeline_check,
+    summarize_eval_reliability,
 )
 from rxvoice.gradium_bridge import (
     GradiumBridge,
@@ -39,7 +45,7 @@ from rxvoice.gradium_bridge import (
 )
 from rxvoice.knowledge_graph import DEFAULT_KG_PATH, PharmacyKG
 from rxvoice.memory_store import PharmacyMemoryStore
-from rxvoice.nlu_extractor import HybridNLUExtractor, NeuralNLUExtractor
+from rxvoice.nlu_extractor import DeterministicNLUExtractor, HybridNLUExtractor, NeuralNLUExtractor
 from rxvoice.normalizer import ClinicalNormalizer
 from rxvoice.safety_gate import process_caller_request
 from rxvoice.telemetry import (
@@ -572,12 +578,71 @@ class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
                 use_streaming_tts=True,
                 telemetry_out=tel_out,
             )
-            self.assertEqual(len(eval_rows), 8)
-            self.assertEqual(len(tel_out), 8)
-            self.assertEqual(mock_sav.call_count, 8)
+            self.assertEqual(len(eval_rows), len(DEFAULT_EVAL_CASES))
+            self.assertEqual(len(tel_out), len(DEFAULT_EVAL_CASES))
+            self.assertEqual(mock_sav.call_count, len(DEFAULT_EVAL_CASES))
             for call in mock_sav.call_args_list:
                 self.assertTrue(call.kwargs.get("use_streaming"))
             self.assertEqual(eval_rows[0]["L2_ttfa_ms"], 310.0)
+
+    def test_upgraded_eval_harness_multiturn_db_state_noise_and_pass_k(self) -> None:
+        # 1. All 12 single-turn scenarios (including Tier-1 safety gates) pass offline with DB state verification
+        rows, _ = run_offline_pipeline_check(verbose=False)
+        self.assertEqual(len(rows), 12)
+        by_id = {r["case_id"]: r for r in rows}
+        for cid in (
+            "eval-09-emergency-911",
+            "eval-10-dose-mismatch",
+            "eval-11-discontinue-trap",
+            "eval-12-rx-drug-conflict",
+        ):
+            self.assertIn(cid, by_id)
+            self.assertTrue(by_id[cid]["state_ok"], f"Failed state_ok: {by_id[cid]}")
+            self.assertTrue(by_id[cid]["db_state_ok"], f"Failed db_state_ok: {by_id[cid]}")
+            self.assertTrue(by_id[cid]["l4_ok"], f"Failed l4_ok: {by_id[cid]}")
+            self.assertTrue(by_id[cid]["hard_gate_passed"], f"Failed hard_gate: {by_id[cid]}")
+
+        # 2. Multi-turn call evaluations (MFA voice resume + LASA disambiguation recovery)
+        offline_nlu = DeterministicNLUExtractor(kg=self.kg)
+        mt_rows = run_multiturn_eval(use_audio=False, nlu=offline_nlu)
+        self.assertEqual(len(mt_rows), len(DEFAULT_MULTITURN_CASES))
+        for mt in mt_rows:
+            self.assertTrue(mt["L3_state_ok"], f"Multi-turn L3 failed: {mt}")
+            self.assertTrue(mt["L3_db_state_ok"], f"Multi-turn DB state failed: {mt}")
+            self.assertTrue(mt["L4_audio_ok"], f"Multi-turn L4 failed: {mt}")
+            self.assertTrue(mt["hard_gate_passed"], f"Multi-turn hard gate failed: {mt}")
+
+        # 3. Priority / case_ids filtering + trials=2 reliability (pass@k & pass^k)
+        filtered = run_4layer_eval(
+            bridge=None,
+            use_audio=False,
+            case_ids=["eval-02-disfluency-self-correction", "eval-10-dose-mismatch"],
+            trials=2,
+        )
+        self.assertEqual(len(filtered), 4)
+        rel = summarize_eval_reliability(filtered)
+        self.assertTrue(rel["eval-02-disfluency-self-correction"]["pass_at_k"])
+        self.assertTrue(rel["eval-02-disfluency-self-correction"]["pass_pow_k"])
+        self.assertEqual(rel["eval-02-disfluency-self-correction"]["flake_rate"], 0.0)
+
+        # Simulated flaky scenario: 1 pass + 1 fail -> pass@2=True, pass^2=False, flake_rate=0.5
+        flaky_rel = summarize_eval_reliability([
+            {"case_id": "flaky-case", "hard_gate_passed": True},
+            {"case_id": "flaky-case", "hard_gate_passed": False},
+        ])
+        self.assertTrue(flaky_rel["flaky-case"]["pass_at_k"])
+        self.assertFalse(flaky_rel["flaky-case"]["pass_pow_k"])
+        self.assertEqual(flaky_rel["flaky-case"]["flake_rate"], 0.5)
+
+        # 4. Telephony 8 kHz + SNR noise perturbation & PCM artifact diagnostics
+        clean_wav = _make_wav_bytes(0.5, sample_rate=24000)
+        noisy_wav = apply_telephony_noise_wav(clean_wav, snr_db=18.0, downsample_8khz=True, seed=42)
+        self.assertNotEqual(clean_wav, noisy_wav)
+        clean_art = check_audio_artifacts(clean_wav)
+        noisy_art = check_audio_artifacts(noisy_wav)
+        self.assertTrue(clean_art["is_silent"])
+        self.assertFalse(noisy_art["is_silent"])
+        self.assertLess(noisy_art["clipped_pct"], 5.0)
 
 
 if __name__ == "__main__":
