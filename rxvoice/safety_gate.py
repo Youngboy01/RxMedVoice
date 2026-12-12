@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
@@ -40,6 +41,7 @@ from .nlu_extractor import (
     extract_rx_id,
     resolve_drugs,
 )
+from .telemetry import StageTimer, TurnTelemetry
 
 
 @dataclass
@@ -58,6 +60,7 @@ class SafetyDecision:
     rx_id: Optional[str] = None
     drug_name: Optional[str] = None
     critical_tokens: List[str] = field(default_factory=list)
+    telemetry: Optional[TurnTelemetry] = None
 
 
 @dataclass
@@ -361,15 +364,57 @@ def process_caller_request(
     caller_name: Optional[str] = None,
     caller_dob: Optional[str] = None,
     nlu: Optional[HybridNLUExtractor] = None,
+    telemetry: Optional[TurnTelemetry] = None,
 ) -> Tuple[ExtractedRequest, SafetyDecision]:
     """Run full clinical safety pipeline: Gate 0 -> Voice-MFA -> Stage 1 NLU -> Gates 1-4 -> Stage 3 Commit."""
+    turn_t0 = time.perf_counter()
+    gate_clock: List[Optional[float]] = [None]
+    req, decision = _process_caller_request_core(
+        raw_transcript=raw_transcript,
+        patient_id=patient_id,
+        store=store,
+        prior_intent=prior_intent,
+        session=session,
+        require_auth=require_auth,
+        caller_name=caller_name,
+        caller_dob=caller_dob,
+        nlu=nlu,
+        telemetry=telemetry,
+        _gate_clock=gate_clock,
+    )
+    if telemetry is not None:
+        if gate_clock[0] is not None:
+            telemetry.safety_gates_ms += (time.perf_counter() - gate_clock[0]) * 1000.0
+            gate_clock[0] = None
+        telemetry.action = decision.action
+        telemetry.total_turn_ms = (time.perf_counter() - turn_t0) * 1000.0
+        decision.telemetry = telemetry
+    return req, decision
+
+
+def _process_caller_request_core(
+    raw_transcript: str,
+    patient_id: str,
+    store: PharmacyMemoryStore,
+    prior_intent: Optional[str] = None,
+    session: Optional[CallSession] = None,
+    require_auth: bool = False,
+    caller_name: Optional[str] = None,
+    caller_dob: Optional[str] = None,
+    nlu: Optional[HybridNLUExtractor] = None,
+    telemetry: Optional[TurnTelemetry] = None,
+    _gate_clock: Optional[List[Optional[float]]] = None,
+) -> Tuple[ExtractedRequest, SafetyDecision]:
     prev_pending_action = session.pending_action if session is not None else None
 
     # -----------------------------------------------------------------------
     # Step 0: Emergency & Handoff Reflex (Raw transcript, pre-auth, < 0.3 ms)
     # -----------------------------------------------------------------------
-    em = evaluate_emergency_gate(raw_transcript)
+    with StageTimer(telemetry, "gate0_ms"):
+        em = evaluate_emergency_gate(raw_transcript)
     if em is not None:
+        if telemetry is not None:
+            telemetry.gate0_rule = em.matched_rule
         if store.get_patient(patient_id) is not None:
             store.write_audit_log_async(patient_id, "", em.action.upper(), em.matched_rule)
         _clear_pending_session(session, reset_stalls=True)
@@ -457,11 +502,19 @@ def process_caller_request(
             nlu_prior_intent = session.pending_intent
 
         extractor = nlu if nlu is not None else _get_default_nlu(store)
-        frame = extractor.extract(
-            raw_transcript,
-            prior_intent=nlu_prior_intent,
-            patient_rx_ids=patient_rx_ids,
-        )
+        with StageTimer(telemetry, "nlu_ms"):
+            frame = extractor.extract(
+                raw_transcript,
+                prior_intent=nlu_prior_intent,
+                patient_rx_ids=patient_rx_ids,
+            )
+        if telemetry is not None:
+            telemetry.nlu_source = frame.source
+            neural_obj = getattr(extractor, "neural", None)
+            if neural_obj is not None:
+                fallback_reason = getattr(neural_obj, "last_fallback_reason", None)
+                if fallback_reason:
+                    telemetry.nlu_fallback_reason = fallback_reason
 
         # Bare "yes" on clarify_intent must NEVER auto-refill
         if (
@@ -605,12 +658,14 @@ def process_caller_request(
     #         Rx-ID/Drug Conflict, Active-Rx Ranking, Dose Match & LASA
     # -----------------------------------------------------------------------
     # 3a. SQLite Freshness Sync (< 0.5 ms — ensures resolver, layman & allergy see latest DB state)
-    ctx = store.refresh_patient(patient_id) or ctx
+    with StageTimer(telemetry, "sqlite_freshness_ms"):
+        ctx = store.refresh_patient(patient_id) or ctx
     patient_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
 
-    resolved_targets, target_lasa_ambig = _resolve_candidate_terms(
-        frame.target_drugs, kg, patient_rx_drugs
-    )
+    with StageTimer(telemetry, "kg_resolve_ms"):
+        resolved_targets, target_lasa_ambig = _resolve_candidate_terms(
+            frame.target_drugs, kg, patient_rx_drugs
+        )
     if target_lasa_ambig is not None:
         a, b = target_lasa_ambig
         req = ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, a, [a, b])
@@ -625,9 +680,10 @@ def process_caller_request(
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=a)
 
-    resolved_co_drugs, co_lasa_ambig = _resolve_candidate_terms(
-        frame.co_drugs_asked, kg, patient_rx_drugs
-    )
+    with StageTimer(telemetry, "kg_resolve_ms"):
+        resolved_co_drugs, co_lasa_ambig = _resolve_candidate_terms(
+            frame.co_drugs_asked, kg, patient_rx_drugs
+        )
     if co_lasa_ambig is not None:
         a, b = co_lasa_ambig
         req = ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, a, [a, b])
@@ -693,14 +749,17 @@ def process_caller_request(
 
     # Layman fallback only if no resolved_targets and no rx_id
     if not resolved_targets and not rx_id:
-        layman_source = frame.layman_symptom_or_class or frame.cleaned_text
-        layman_drug = kg.resolve_layman_drugs(layman_source, patient_rx_drugs)
-        if not layman_drug and frame.cleaned_text and layman_source != frame.cleaned_text:
-            layman_drug = kg.resolve_layman_drugs(frame.cleaned_text, patient_rx_drugs)
-        if layman_drug:
-            canon_layman = kg.canonicalize(layman_drug) or layman_drug.lower().strip()
-            resolved_targets = [canon_layman]
+        with StageTimer(telemetry, "kg_resolve_ms"):
+            layman_source = frame.layman_symptom_or_class or frame.cleaned_text
+            layman_drug = kg.resolve_layman_drugs(layman_source, patient_rx_drugs)
+            if not layman_drug and frame.cleaned_text and layman_source != frame.cleaned_text:
+                layman_drug = kg.resolve_layman_drugs(frame.cleaned_text, patient_rx_drugs)
+            if layman_drug:
+                canon_layman = kg.canonicalize(layman_drug) or layman_drug.lower().strip()
+                resolved_targets = [canon_layman]
 
+    if _gate_clock is not None:
+        _gate_clock[0] = time.perf_counter()
     best_drug: Optional[str] = resolved_targets[0] if resolved_targets else None
     all_drugs_for_req = list(dict.fromkeys(resolved_targets + resolved_co_drugs))
 
@@ -902,7 +961,7 @@ def process_caller_request(
             drug_name=best_drug,
             rx_id=rx_id,
             response_text="I could not find a matching prescription on your profile. Let me connect you to a pharmacist.",
-            critical_tokens=[t for t in (best_drug, rx_id) if t],
+            critical_tokens=[],
         )
         return req, _finalize_session_decision(
             session, prev_pending_action, frame, dec, best_drug=best_drug
@@ -1046,8 +1105,12 @@ def process_caller_request(
     # -----------------------------------------------------------------------
     # Stage 3: Atomic BEGIN IMMEDIATE SQLite Commit (75% / 90% Pro-DUR Guard)
     # -----------------------------------------------------------------------
+    if telemetry is not None and _gate_clock is not None and _gate_clock[0] is not None:
+        telemetry.safety_gates_ms += (time.perf_counter() - _gate_clock[0]) * 1000.0
+        _gate_clock[0] = None
     min_elapsed_ratio = 0.90 if dea_schedule in ("C-III", "C-IV", "C-V") else 0.75
-    commit = store.commit_refill(patient_id, rx_code, min_elapsed_ratio=min_elapsed_ratio)
+    with StageTimer(telemetry, "sqlite_commit_ms"):
+        commit = store.commit_refill(patient_id, rx_code, min_elapsed_ratio=min_elapsed_ratio)
     if not commit["ok"]:
         reason = commit["reason"]
         if reason == "prescription_expired":
