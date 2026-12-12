@@ -198,6 +198,18 @@ class TestDeterministicBugFixes(unittest.TestCase):
         self.assertEqual(extract_rx_id("Refill my prescription RX forty ninety-two"), "RX-4092")
         self.assertEqual(extract_rx_id("Check RX sixty-two oh two"), "RX-6202")
         self.assertEqual(extract_rx_id("Refill RX fifteen twenty-three"), "RX-1523")
+        # Real Gradium STT comma-spaced prefixes & digit groups
+        self.assertEqual(
+            extract_rx_id("yeah. can I get a refill for my blood thinner? prescription R, X dash 4092, please."),
+            "RX-4092",
+        )
+        self.assertEqual(extract_rx_id("prescription R, X-4, 092."), "RX-4092")
+        self.assertEqual(extract_rx_id("Please refill my hydralacine. prescription R, X-5, 101."), "RX-5101")
+        self.assertEqual(extract_rx_id("Check MED-7, 319 please."), "MED-7319")
+        self.assertEqual(
+            extract_rx_id("prescription R, X-4, 092.", patient_rx_ids=["RX-4092"]),
+            "RX-4092",
+        )
         self.assertEqual(extract_rx_id("prescription our ex four oh nine two"), "RX-4092")
 
     def test_bug11a_resolve_drugs_no_english_phrase_fusion(self):

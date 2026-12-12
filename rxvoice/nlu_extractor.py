@@ -383,12 +383,13 @@ def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Opti
 
     # 1. Patient-scoped match first (exact prefix+digits or unique 3-8 digit match not followed by a dose unit)
     if patient_rx_ids:
-        compact_digits = re.sub(r"(?<=\d)\s+(?=\d)", "", normalized)
+        compact_digits = re.sub(r"(?<=\d)[\s,-]+(?=\d)", "", normalized)
         for rx_id in patient_rx_ids:
             m_id = re.match(r"^([a-zA-Z]+)-?(\d+)$", rx_id.strip())
             if m_id:
                 pfx, num = m_id.group(1), m_id.group(2)
-                if re.search(rf"\b{re.escape(pfx)}\s*-?\s*{re.escape(num)}\b", compact_digits, re.IGNORECASE):
+                spaced_pfx = r"[\s,.-]*".join(re.escape(ch) for ch in pfx)
+                if re.search(rf"\b{spaced_pfx}[\s,.-]*{re.escape(num)}\b", compact_digits, re.IGNORECASE):
                     return rx_id
         spoken_nums = [
             n
@@ -404,9 +405,9 @@ def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Opti
             if rx_num and rx_num in spoken_nums:
                 return rx_id
 
-    # 2. Spoken RX homophones (e.g. "R X dash 4092", "RX forty ninety-two", "our ex four oh nine two")
+    # 2. Spoken RX homophones (e.g. "R, X dash 4092", "R, X-4, 092", "RX forty ninety-two", "our ex four oh nine two")
     m = re.search(
-        r"\b(?:r|are|our)\s*-?\s*(?:x|ex)\s*-?\s*(\d[\d\s-]{1,12}\d)\b"
+        r"\b(?:r|are|our)[\s,.-]*(?:x|ex)[\s,.-]*(\d[\d\s,-]{1,14}\d)\b"
         r"(?!\s*(?:mg|mcg|g|ml|iu|meq|%|milligrams?|micrograms?|grams?|milliliters?)\b)",
         normalized,
         flags=re.IGNORECASE,
@@ -416,9 +417,9 @@ def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Opti
         if 3 <= len(digits) <= 8:
             return f"RX-{digits}"
 
-    # 3. General <2-4 letter prefix>-<3-8 digits> (e.g. "id-234", "pid-9274", "xyz-2937")
+    # 3. General <2-4 letter prefix>-<3-8 digits> (e.g. "id-234", "pid-9274", "MED-7, 319")
     m_gen = re.search(
-        r"\b([a-zA-Z]{2,4})\s*-\s*(\d[\d\s-]{1,12}\d)\b"
+        r"\b([a-zA-Z]{2,4})\s*-\s*(\d[\d\s,-]{1,14}\d)\b"
         r"(?!\s*(?:mg|mcg|g|ml|iu|meq|%|milligrams?|micrograms?|grams?|milliliters?)\b)",
         normalized,
     )
