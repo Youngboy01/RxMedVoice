@@ -669,6 +669,95 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertIsNone(kg.check_interaction("aspirin", "acetaminophen"))
         self.assertIsNone(kg.check_interaction("aspirin", "clopidogrel"))
 
+    def test_resolve_term_deterministic_blocking_and_patient_twin_priority(self) -> None:
+        kg = self.store.kg
+
+        # Priority 1: Disambiguation twin must prefer the LASA neighbor on the patient's profile
+        st1, c1 = kg.resolve_term("prednisolne", patient_rx_drugs=["prednisone"])
+        self.assertEqual(st1, "ambiguous_lasa")
+        self.assertEqual(c1, ["prednisolone", "prednisone"])
+
+        st2, c2 = kg.resolve_term("hydroxyzinee", patient_rx_drugs=["hydromorphone"])
+        self.assertEqual(st2, "ambiguous_lasa")
+        self.assertEqual(c2, ["hydroxyzine", "hydromorphone"])
+
+        st3, c3 = kg.resolve_term("zoloftt", patient_rx_drugs=["simvastatin"])
+        self.assertEqual(st3, "ambiguous_lasa")
+        self.assertEqual(c3, ["sertraline", "simvastatin"])
+
+        # Non-LASA typo with large patient Rx list (>30 total candidates) must never evict patient drug
+        large_profile = [
+            "atorvastatin", "metformin", "lisinopril", "amlodipine", "losartan",
+            "metoprolol", "furosemide", "omeprazole", "sertraline", "gabapentin",
+            "levothyroxine", "clopidogrel", "warfarin", "digoxin", "apixaban",
+        ]
+        st4, c4 = kg.resolve_term("apixabn", patient_rx_drugs=large_profile)
+        self.assertEqual(st4, "resolved")
+        self.assertEqual(c4, ["apixaban"])
+
+    def test_memory_store_snapshot_isolation_and_concurrent_audit_safety(self) -> None:
+        import concurrent.futures
+
+        # Snapshot isolation: mutating returned PatientContext must not corrupt cached store state
+        snap1 = self.store.get_patient("P-101")
+        snap1.allergies = "CORRUPTED"
+        snap1.prescriptions.clear()
+        snap2 = self.store.get_patient("P-101")
+        self.assertEqual(snap2.allergies, "NKDA")
+        self.assertGreaterEqual(len(snap2.prescriptions), 2)
+
+        # Concurrent readers, refreshes, and async audit writes must not raise or lose handles
+        def _worker(idx: int) -> bool:
+            ctx = self.store.refresh_patient("P-101")
+            _ = [rx["drug_name"] for rx in ctx.prescriptions]
+            self.store.write_audit_log_async("P-101", "RX-4092", f"TEST_{idx}", "concurrent")
+            return True
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(_worker, range(16)))
+        self.assertTrue(all(results))
+        self.store.flush_audit_logs()
+
+    def test_voice_mfa_allows_cancel_without_llm_or_auth_failure(self) -> None:
+        from unittest.mock import MagicMock
+
+        mock_nlu = MagicMock()
+        mock_nlu.extract.return_value = self.store.kg and __import__(
+            "rxvoice.nlu_extractor", fromlist=["DeterministicNLUExtractor"]
+        ).DeterministicNLUExtractor(kg=self.store.kg).extract("Refill my apixaban")
+
+        sess = CallSession()
+        _, d1 = process_caller_request(
+            "Refill my apixaban", "P-101", self.store, session=sess, require_auth=True, nlu=mock_nlu
+        )
+        self.assertEqual(d1.action, "auth_required")
+        self.assertEqual(mock_nlu.extract.call_count, 1)
+
+        # Turn 2: "Cancel, never mind" must cancel locally (0 LLM calls, 0 auth_failures, 0 PHI)
+        _, d2 = process_caller_request(
+            "Cancel, never mind", "P-101", self.store, session=sess, require_auth=True, nlu=mock_nlu
+        )
+        self.assertEqual(d2.action, "cancelled")
+        self.assertEqual(sess.auth_failures, 0)
+        self.assertIsNone(sess.pending_action)
+        self.assertEqual(mock_nlu.extract.call_count, 1)
+
+        # Turn 2 with "No, my name is Priya Raman, April 12, 1985" must NOT falsely cancel
+        sess2 = CallSession()
+        process_caller_request(
+            "Refill my apixaban", "P-101", self.store, session=sess2, require_auth=True, nlu=mock_nlu
+        )
+        _, d_ok = process_caller_request(
+            "No, my name is Priya Raman, April 12, 1985",
+            "P-101",
+            self.store,
+            session=sess2,
+            require_auth=True,
+            nlu=mock_nlu,
+        )
+        self.assertEqual(d_ok.action, "refill_confirmed")
+        self.assertTrue(sess2.authenticated)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

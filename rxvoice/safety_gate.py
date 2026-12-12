@@ -451,6 +451,15 @@ def _process_caller_request_core(
         and not session.authenticated
         and session.pending_action == "auth_required"
     ):
+        # Allow local pre-auth cancel opt-out without calling external LLMs or burning an auth attempt
+        if detect_intent(clean_disfluencies(raw_transcript or "")) == "cancel":
+            _clear_pending_session(session, reset_stalls=True)
+            req = ExtractedRequest(raw_transcript, "cancel", None, None, [])
+            return req, SafetyDecision(
+                action="cancelled",
+                response_text="Understood, I have not processed any refill. Let me know if you need anything else.",
+                critical_tokens=[],
+            )
         ctx = store.get_patient(patient_id)
         if not ctx:
             req = ExtractedRequest(raw_transcript, "unknown", None, None, [])

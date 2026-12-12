@@ -356,13 +356,47 @@ class PharmacyKG:
             if exact_collapsed:
                 return "resolved", [exact_collapsed]
 
-        # Step 2: O(1) phonetic bucket + 3-gram blocking (<= 30 candidates)
-        candidate_drugs: Set[str] = set()
-        pk = _phonetic_key(clean)
-        if pk and pk in self.phonetic_index:
-            candidate_drugs.update(self.phonetic_index[pk])
+        # Step 2: Deterministic priority-ordered blocking (patient Rx + LASA twins first,
+        # never evicted by set-hash slicing, followed by phonetic bucket or ranked 3-grams)
+        ordered_candidates: List[str] = []
+        seen_candidates: Set[str] = set()
 
-        if not candidate_drugs:
+        def _add_candidate(drug_name: Optional[str]) -> None:
+            if drug_name and drug_name not in seen_candidates:
+                seen_candidates.add(drug_name)
+                ordered_candidates.append(drug_name)
+
+        patient_canon_set: Set[str] = set()
+        if patient_rx_drugs:
+            for rx_d in patient_rx_drugs:
+                rx_low = (rx_d or "").lower().strip()
+                if not rx_low:
+                    continue
+                canon = self.canonicalize(rx_low)
+                if canon:
+                    patient_canon_set.add(canon)
+                    _add_candidate(canon)
+                else:
+                    patient_canon_set.add(rx_low)
+            for rx_d in patient_rx_drugs:
+                canon = self.canonicalize(rx_d)
+                if canon:
+                    for edge in self.get_lasa_neighbors(canon):
+                        n_canon = self.canonicalize(edge.other)
+                        if n_canon:
+                            _add_candidate(n_canon)
+
+        tier1_count = len(ordered_candidates)
+        max_candidates = max(30, tier1_count)
+
+        pk = _phonetic_key(clean)
+        phonetic_hits = sorted(self.phonetic_index.get(pk, ())) if pk else []
+        if phonetic_hits:
+            for d in phonetic_hits:
+                if len(ordered_candidates) >= max_candidates:
+                    break
+                _add_candidate(d)
+        else:
             grams = _char_trigrams(clean)
             term_hits: Dict[str, int] = {}
             for tg in grams:
@@ -370,37 +404,25 @@ class PharmacyKG:
                     term_hits[term] = term_hits.get(term, 0) + 1
             ranked_terms = sorted(
                 ((cnt, t) for t, cnt in term_hits.items() if cnt >= 2),
-                reverse=True,
+                key=lambda item: (-item[0], item[1]),
             )[:25]
             for _, term in ranked_terms:
-                canon = self.canonicalize(term)
-                if canon:
-                    candidate_drugs.add(canon)
+                if len(ordered_candidates) >= max_candidates:
+                    break
+                _add_candidate(self.canonicalize(term))
 
-        # Union with patient profile drugs, their brands, and their LASA neighbors
-        if patient_rx_drugs:
-            for rx_d in patient_rx_drugs:
-                canon = self.canonicalize(rx_d)
-                if canon:
-                    candidate_drugs.add(canon)
-                    for edge in self.get_lasa_neighbors(canon):
-                        n_canon = self.canonicalize(edge.other)
-                        if n_canon:
-                            candidate_drugs.add(n_canon)
-
-        if not candidate_drugs:
+        if not ordered_candidates:
             return "unresolved", [surface]
 
-        # Cap scored canonical drugs to <= 30
         scored: List[Tuple[float, str]] = []
-        for drug in list(candidate_drugs)[:30]:
+        for drug in ordered_candidates:
             best_for_drug = poca_similarity(clean, drug)
             for brand in self.drug_to_brands.get(drug, ()):
                 b_score = poca_similarity(clean, brand)
                 if b_score > best_for_drug:
                     best_for_drug = b_score
             scored.append((best_for_drug, drug))
-        scored.sort(key=lambda x: x[0], reverse=True)
+        scored.sort(key=lambda x: (-x[0], x[1]))
 
         best_score, best_drug = scored[0]
         runner_score, runner_drug = scored[1] if len(scored) > 1 else (0.0, None)
@@ -410,7 +432,33 @@ class PharmacyKG:
         if best_score >= 0.80 and not lasa_neighbors and (best_score - runner_score) >= 0.10:
             return "resolved", [best_drug]
         if best_score >= 0.78 and (lasa_neighbors or (runner_drug and (best_score - runner_score) < 0.10)):
-            other = lasa_neighbors[0].other if lasa_neighbors else runner_drug
+            other: Optional[str] = None
+            # Priority 1: LASA twin actually present on the patient's profile
+            if patient_canon_set and lasa_neighbors:
+                for edge in lasa_neighbors:
+                    edge_canon = self.canonicalize(edge.other) or edge.other
+                    if edge_canon != best_drug and edge_canon in patient_canon_set:
+                        other = edge_canon
+                        break
+            # Priority 2: Close runner-up or runner-up that is itself a LASA neighbor
+            if other is None and runner_drug and runner_drug != best_drug:
+                neighbor_canons = {
+                    (self.canonicalize(e.other) or e.other) for e in lasa_neighbors
+                }
+                if (best_score - runner_score) < 0.10 or runner_drug in neighbor_canons:
+                    other = runner_drug
+            # Priority 3: Highest-scoring ISMP LASA neighbor
+            if other is None and lasa_neighbors:
+                ranked_neighbors = sorted(
+                    lasa_neighbors,
+                    key=lambda e: (
+                        1 if e.source == "ISMP" else 0,
+                        poca_similarity(clean, e.other),
+                        e.score,
+                    ),
+                    reverse=True,
+                )
+                other = ranked_neighbors[0].other
             return "ambiguous_lasa", [best_drug, other] if other else [best_drug]
         return "unresolved", [surface]
 

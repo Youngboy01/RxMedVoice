@@ -83,6 +83,18 @@ class PharmacyMemoryStore:
         self.preload_ms: float = 0.0
         self._audit_threads: List[threading.Thread] = []
         self._cache_lock = threading.Lock()
+        self._audit_lock = threading.Lock()
+
+    @staticmethod
+    def _snapshot_patient(ctx: PatientContext) -> PatientContext:
+        """Return an isolated copy of PatientContext so concurrent readers never race with writers."""
+        return PatientContext(
+            patient_id=ctx.patient_id,
+            full_name=ctx.full_name,
+            allergies=ctx.allergies,
+            dob=ctx.dob,
+            prescriptions=[dict(rx) for rx in ctx.prescriptions],
+        )
 
     def preload(self) -> float:
         """Hydrate all patient state and the compiled PharmacyKG off the critical path."""
@@ -115,9 +127,10 @@ class PharmacyMemoryStore:
         return self.preload_ms
 
     def get_patient(self, patient_id: str) -> Optional[PatientContext]:
-        """O(1) in-memory lookup on the critical path."""
+        """O(1) in-memory snapshot lookup on the critical path."""
         with self._cache_lock:
-            return self.patients.get(patient_id)
+            ctx = self.patients.get(patient_id)
+            return self._snapshot_patient(ctx) if ctx is not None else None
 
     def verify_patient_identity(
         self,
@@ -162,23 +175,16 @@ class PharmacyMemoryStore:
         finally:
             conn.close()
 
+        ctx = PatientContext(
+            patient_id=p_row["patient_id"],
+            full_name=p_row["full_name"],
+            allergies=p_row["allergies"],
+            dob=p_row["dob"] or "",
+            prescriptions=rx_rows,
+        )
         with self._cache_lock:
-            existing = self.patients.get(patient_id)
-            if existing is not None:
-                existing.full_name = p_row["full_name"]
-                existing.dob = p_row["dob"] or ""
-                existing.allergies = p_row["allergies"]
-                existing.prescriptions = rx_rows
-                return existing
-            ctx = PatientContext(
-                patient_id=p_row["patient_id"],
-                full_name=p_row["full_name"],
-                allergies=p_row["allergies"],
-                dob=p_row["dob"] or "",
-                prescriptions=rx_rows,
-            )
             self.patients[patient_id] = ctx
-            return ctx
+            return self._snapshot_patient(ctx)
 
     def commit_refill(
         self,
@@ -299,14 +305,27 @@ class PharmacyMemoryStore:
         finally:
             conn.close()
 
-        # Sync in-memory cache
+        # Sync in-memory cache via copy-on-write so concurrent readers never observe partial mutations
         with self._cache_lock:
             ctx = self.patients.get(patient_id)
-            if ctx:
-                for rx in ctx.prescriptions:
-                    if rx["rx_id"] == rx_id:
-                        rx["refills_remaining"] = after_dict["refills_remaining"]
-                        rx["last_filled"] = after_dict["last_filled"]
+            if ctx is not None:
+                updated_rxs = [
+                    {
+                        **rx,
+                        "refills_remaining": after_dict["refills_remaining"],
+                        "last_filled": after_dict["last_filled"],
+                    }
+                    if rx["rx_id"] == rx_id
+                    else dict(rx)
+                    for rx in ctx.prescriptions
+                ]
+                self.patients[patient_id] = PatientContext(
+                    patient_id=ctx.patient_id,
+                    full_name=ctx.full_name,
+                    allergies=ctx.allergies,
+                    dob=ctx.dob,
+                    prescriptions=updated_rxs,
+                )
 
         return {"ok": True, "rx": after_dict}
 
@@ -332,20 +351,24 @@ class PharmacyMemoryStore:
 
     def write_audit_log_async(self, patient_id: str, rx_id: str, action: str, details: str) -> None:
         """Post-turn audit write (runs off the critical path in a daemon thread)."""
-        self._audit_threads = [t for t in self._audit_threads if t.is_alive()]
         t = threading.Thread(
             target=self._write_audit_log_sync,
             args=(patient_id, rx_id, action, details),
             daemon=True,
         )
-        self._audit_threads.append(t)
+        with self._audit_lock:
+            self._audit_threads = [th for th in self._audit_threads if th.is_alive()]
+            self._audit_threads.append(t)
         t.start()
 
     def flush_audit_logs(self, timeout: float = 2.0) -> None:
-        """Join pending background audit threads and prune finished ones."""
-        for t in list(self._audit_threads):
+        """Join pending background audit threads and prune finished ones without holding locks across join."""
+        with self._audit_lock:
+            pending = list(self._audit_threads)
+        for t in pending:
             t.join(timeout=timeout)
-        self._audit_threads = [t for t in self._audit_threads if t.is_alive()]
+        with self._audit_lock:
+            self._audit_threads = [t for t in self._audit_threads if t.is_alive()]
 
     def build_stt_keywords(self, patient_id: Optional[str] = None, max_variants: int = 500) -> List[str]:
         """Build a two-tier Gradium STT keyword list from RAM (<1 ms) via PharmacyKG."""
