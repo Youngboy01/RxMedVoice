@@ -566,6 +566,10 @@ class PharmacyKG:
         a_low, b_low = a.lower().strip(), b.lower().strip()
         if a_low == b_low:
             return False
+        # Check direct surface-level LASA edge first (supports IR vs. ER formulation pairs)
+        for edge in self.lasa_index.get(a_low, ()):
+            if edge.other == b_low:
+                return True
         canon_a = self.canonicalize(a_low) or a_low
         canon_b = self.canonicalize(b_low) or b_low
         if canon_a == canon_b:

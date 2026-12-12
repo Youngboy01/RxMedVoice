@@ -590,6 +590,38 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(s3.action, "refill_confirmed")
         self.assertEqual(s3.rx_id, "RX-4092")
 
+    def test_oxycodone_oxycontin_ir_er_lasa_separation(self) -> None:
+        from rxvoice.gradium_bridge import check_critical_tokens
+
+        kg = self.store.kg
+        # IR vs. ER LASA pair must be active and distinct, while same-formulation brand/generic is not LASA
+        self.assertTrue(kg.is_lasa_pair("oxycodone", "oxycontin"))
+        self.assertTrue(kg.is_lasa_pair("oxycodone", "oxycodone er"))
+        self.assertFalse(kg.is_lasa_pair("apixaban", "eliquis"))
+
+        # Clinical safety metadata (C-II, opioid allergy, benzo DDI) preserved on oxycontin / oxycodone er
+        self.assertEqual(kg.get_drug_meta("oxycontin").get("dea_schedule"), "C-II")
+        self.assertIsNotNone(kg.check_allergy_conflict("morphine", "oxycontin"))
+        ddi = kg.check_interaction("alprazolam", "oxycontin")
+        self.assertIsNotNone(ddi)
+        self.assertEqual(ddi.severity, "contraindicated")
+
+        # Patient with IR oxycodone asking about oxycontin must hit lasa_disambiguate (never IR dosing!)
+        self._exec_sql(
+            self.store,
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-8801', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q4-6h PRN', 1, 'active', date('now', '-28 days'), 30)",
+        )
+        _, dec = process_caller_request(
+            "How should I take my oxycontin?", "P-101", self.store
+        )
+        self.assertEqual(dec.action, "lasa_disambiguate")
+
+        # Layer 4 must hard-reject oxycontin when verifying oxycodone
+        ok, missing = check_critical_tokens("Refilled oxycontin 10 milligrams", ["oxycodone"], kg=kg)
+        self.assertFalse(ok)
+        self.assertIn("oxycodone", missing)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
