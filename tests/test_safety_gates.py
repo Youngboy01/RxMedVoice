@@ -504,6 +504,51 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertIsNone(session.pending_intent)
         self.assertIsNone(session.pending_drug)
 
+    def test_review_regression_fixes(self):
+        # 1. Default HybridNLUExtractor is cached per store so circuit breakers & keep-alive sockets persist
+        process_caller_request("Check status of my apixaban", "P-101", self.store)
+        first_nlu = getattr(self.store, "_default_nlu", None)
+        self.assertIsNotNone(first_nlu)
+        process_caller_request("Check status of my atorvastatin", "P-101", self.store)
+        self.assertIs(getattr(self.store, "_default_nlu", None), first_nlu)
+
+        # 2. Gate 3 refresh_patient runs BEFORE layman/term resolution so newly added DB Rx is visible
+        self._exec_sql(
+            self.store,
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-9901', 'P-101', 'levothyroxine', '50 mcg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30)",
+        )
+        _, d_layman = process_caller_request(
+            "Check the status of my thyroid medicine", "P-101", self.store
+        )
+        self.assertEqual(d_layman.action, "status_info")
+        self.assertEqual(d_layman.drug_name, "levothyroxine")
+
+        # 3. Gate 2 admin handoff logs structured intent (never raw spoken transcript / PHI)
+        _, d_admin = process_caller_request(
+            "Transfer prescription RX-4092 to Dr. Smith at 123 Main St Walgreens",
+            "P-101",
+            self.store,
+        )
+        self.assertEqual(d_admin.action, "pharmacist_handoff")
+        self.store.flush_audit_logs()
+        conn = sqlite3.connect(self.store.db_path)
+        row = conn.execute(
+            "SELECT details FROM refill_audit_log WHERE action = 'TRANSFER' ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "intent=transfer")
+        self.assertNotIn("Smith", row[0])
+
+        # 4. Allergy block on dosage_info gives "Do not take this medication" phrasing (not refill phrasing)
+        _, d_allergy_dose = process_caller_request(
+            "How should I take my amoxicillin-clavulanate?", "P-102", self.store
+        )
+        self.assertEqual(d_allergy_dose.action, "blocked_allergy")
+        self.assertIn("Do not take this medication", d_allergy_dose.response_text)
+        self.assertNotIn("cannot process this refill", d_allergy_dose.response_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

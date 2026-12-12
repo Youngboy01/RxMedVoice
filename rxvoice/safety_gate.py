@@ -115,6 +115,15 @@ _BARE_AFFIRM_RE = re.compile(
 )
 
 
+def _get_default_nlu(store: PharmacyMemoryStore) -> HybridNLUExtractor:
+    """Lazily reuse one HybridNLUExtractor per store/KG so circuit breakers & keep-alive sockets persist."""
+    cached = getattr(store, "_default_nlu", None)
+    if cached is None or cached.kg is not store.kg:
+        cached = HybridNLUExtractor(kg=store.kg)
+        setattr(store, "_default_nlu", cached)
+    return cached
+
+
 def _refill_word(count: int) -> str:
     """Return singular or plural refill label for a given count."""
     return "refill" if count == 1 else "refills"
@@ -447,7 +456,7 @@ def process_caller_request(
         if nlu_prior_intent is None and session is not None and session.pending_action != "clarify_intent":
             nlu_prior_intent = session.pending_intent
 
-        extractor = nlu if nlu is not None else HybridNLUExtractor(kg=kg)
+        extractor = nlu if nlu is not None else _get_default_nlu(store)
         frame = extractor.extract(
             raw_transcript,
             prior_intent=nlu_prior_intent,
@@ -571,7 +580,7 @@ def process_caller_request(
             patient_id,
             frame.rx_id or "",
             frame.intent.upper(),
-            frame.cleaned_text[:120],
+            f"intent={frame.intent}",
         )
         _clear_pending_session(session, reset_stalls=True)
         req = ExtractedRequest(
@@ -592,9 +601,11 @@ def process_caller_request(
         )
 
     # -----------------------------------------------------------------------
-    # Gate 3: 3-Step Term Resolution, Session Merge, Multi-Drug, Freshness Sync,
+    # Gate 3: Freshness Sync, 3-Step Term Resolution, Session Merge, Multi-Drug,
     #         Rx-ID/Drug Conflict, Active-Rx Ranking, Dose Match & LASA
     # -----------------------------------------------------------------------
+    # 3a. SQLite Freshness Sync (< 0.5 ms — ensures resolver, layman & allergy see latest DB state)
+    ctx = store.refresh_patient(patient_id) or ctx
     patient_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
 
     resolved_targets, target_lasa_ambig = _resolve_candidate_terms(
@@ -734,9 +745,6 @@ def process_caller_request(
         return req, _finalize_session_decision(
             session, prev_pending_action, frame, dec, best_drug=resolved_targets[0]
         )
-
-    # 3b. SQLite Freshness Sync (< 0.5 ms — fixes stale RAM allergies/status/fill dates)
-    ctx = store.refresh_patient(patient_id) or ctx
 
     # For interaction_query / dosage_info, prioritize whichever mentioned drug is on the patient's profile
     if intent in ("dosage_info", "interaction_query"):
@@ -926,13 +934,18 @@ def process_caller_request(
                 critical_tokens=[rx_code, drug, strength, str(rem), matched_allergy],
             )
             return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
+        allergy_tail = (
+            "Do not take this medication. Please speak with your pharmacist."
+            if intent in ("dosage_info", "interaction_query")
+            else "I cannot process this refill. Please speak with your pharmacist."
+        )
         dec = SafetyDecision(
             action="blocked_allergy",
             rx_id=rx_code,
             drug_name=drug,
             response_text=(
                 f"Safety alert: your profile lists a {matched_allergy} allergy, which conflicts with {drug} {strength}. "
-                "I cannot process this refill. Please speak with your pharmacist."
+                f"{allergy_tail}"
             ),
             critical_tokens=[drug, strength, matched_allergy],
         )

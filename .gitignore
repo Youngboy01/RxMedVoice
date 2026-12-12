@@ -22,6 +22,12 @@ outputs/
 *.db-wal
 *.db-shm
 
-# Internal handoff & audit notes (local only)
+# Internal handoff, audit notes & agent control-plane (local only)
 docs/PROJECT_HANDOFF.md
 problems.md
+architecture.md
+proposed_architecture.md
+AGENTS.md
+specs/
+guidelines.md
+EXECUTION_GUIDE.md
