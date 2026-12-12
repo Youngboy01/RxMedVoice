@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
-DEFAULT_LEXICON_PATH = Path(__file__).resolve().parent.parent / "data" / "pronunciation_lexicon.json"
+from .knowledge_graph import DEFAULT_KG_PATH, PharmacyKG
 
 SIG_MAP: Dict[str, str] = {
     r"\bRx:\s*": "Prescription: ",
@@ -123,10 +123,17 @@ def _expand_decimal(match: re.Match) -> str:
 
 
 class ClinicalNormalizer:
-    def __init__(self, lexicon_path: Optional[Path] = None):
-        path = lexicon_path or DEFAULT_LEXICON_PATH
-        if path.exists():
-            self.phonetic_lexicon: Dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
+    def __init__(self, lexicon_path: Optional[Path] = None, kg: Optional[PharmacyKG] = None):
+        if lexicon_path is not None:
+            path = Path(lexicon_path)
+            if path.exists():
+                self.phonetic_lexicon: Dict[str, str] = json.loads(path.read_text(encoding="utf-8"))
+            else:
+                self.phonetic_lexicon = {}
+        elif kg is not None:
+            self.phonetic_lexicon = kg.get_phonetic_lexicon()
+        elif DEFAULT_KG_PATH.exists():
+            self.phonetic_lexicon = PharmacyKG.load(DEFAULT_KG_PATH).get_phonetic_lexicon()
         else:
             self.phonetic_lexicon = {}
 

@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from .knowledge_graph import PharmacyKG, _phonetic_key, bisim_similarity, poca_similarity
 from .memory_store import PatientContext, PharmacyMemoryStore
 
 
@@ -108,53 +109,6 @@ def clean_disfluencies(transcript: str) -> str:
                 text = corrected_tail
     return re.sub(r"\s+", " ", text).strip()
 
-# Consumer-to-EPC bridge: maps patient slang to standardized FDA EPC / ATC class terms
-_LAYMAN_CLASS_HINTS = {
-    "blood thinner": ("anticoagulant", "factor xa inhibitor", "vitamin k antagonist", "platelet aggregation inhibitor"),
-    "cholesterol": ("hmg-coa reductase inhibitor", "statin", "antilipemic"),
-    "diabetes": ("biguanide", "sulfonylurea", "insulin", "sglt2", "glp-1"),
-    "blood sugar": ("biguanide", "sulfonylurea", "insulin", "sglt2", "glp-1"),
-    "antibiotic": ("antibacterial", "penicillin", "cephalosporin", "macrolide", "fluoroquinolone"),
-    "blood pressure": ("antihypertensive", "vasodilator", "angiotensin converting enzyme inhibitor", "beta-adrenergic blocker"),
-    "allergy": ("antihistamine", "histamine-1 receptor antagonist"),
-    "itching": ("antihistamine", "histamine-1 receptor antagonist"),
-    "steroid": ("corticosteroid",),
-    "thyroid": ("thyroxine", "thyroid"),
-}
-
-# Fallback class cross-reactivity when EPC metadata is absent (excludes sulfonylureas from sulfa antibiotics)
-_ALLERGY_CLASS_REACTIVITY = {
-    "penicillin": ("amoxicillin", "ampicillin", "piperacillin", "penicillin"),
-    "sulfa": ("sulfamethoxazole", "sulfasalazine", "sulfadiazine", "sulfonamide antibacterial"),
-    "nsaid": ("ibuprofen", "naproxen", "celecoxib", "celebrex", "meloxicam", "ketorolac", "nonsteroidal anti-inflammatory"),
-    "aspirin": ("aspirin", "salicylate"),
-    "statin": ("atorvastatin", "simvastatin", "rosuvastatin", "pravastatin", "hmg-coa reductase inhibitor"),
-    "ace inhibitor": ("lisinopril", "enalapril", "ramipril", "angiotensin converting enzyme inhibitor"),
-}
-
-
-def _find_conflicting_allergy(
-    allergies: str,
-    drug_name: str,
-    drug_meta: Optional[dict] = None,
-) -> Optional[str]:
-    """Return the conflicting allergy term via direct match, FDA EPC/RxClass match, or class fallback."""
-    drug_lower = drug_name.lower()
-    epc_text = " ".join((drug_meta or {}).get("pharm_class_epc", [])).lower()
-    for raw in re.split(r"[,;]+", allergies or ""):
-        allergy = raw.strip().lower()
-        if not allergy or allergy in ("nkda", "none", "no known drug allergies"):
-            continue
-        if allergy in drug_lower:
-            return allergy
-        if epc_text and allergy in epc_text:
-            return allergy
-        for allergy_class, reactive_terms in _ALLERGY_CLASS_REACTIVITY.items():
-            if allergy_class in allergy and any(rt in drug_lower or rt in epc_text for rt in reactive_terms):
-                return allergy
-    return None
-
-
 def _refill_word(count: int) -> str:
     """Return singular or plural refill label for a given count."""
     return "refill" if count == 1 else "refills"
@@ -207,24 +161,6 @@ def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Opti
     return None
 
 
-def _resolve_layman_drug(text: str, ctx: PatientContext, store: PharmacyMemoryStore) -> Optional[str]:
-    """Fallback: match layman condition/class terms against patient Rx EPC/RxClass metadata and warnings."""
-    low = text.lower()
-    for phrase, keywords in _LAYMAN_CLASS_HINTS.items():
-        if phrase in low:
-            matches = []
-            for rx in ctx.prescriptions:
-                drug = rx["drug_name"].lower()
-                meta = store.drugs_cache.get(drug, {})
-                epc_text = " ".join(meta.get("pharm_class_epc", [])).lower()
-                warning = meta.get("warnings", "").lower()
-                if any(kw in drug or kw in epc_text or kw in warning for kw in keywords):
-                    matches.append(rx["drug_name"])
-            if len(matches) == 1:
-                return matches[0]
-    return None
-
-
 _PSEUDO_NEG_PATTERNS = (
     r"\bdon'?t\s+know\b",
     r"\bdo\s+not\s+know\b",
@@ -260,7 +196,7 @@ def _clause_has_negation(clause: str) -> bool:
 def _filter_negated_drugs(
     text: str,
     all_drugs: List[str],
-    drugs_cache: Optional[dict] = None,
+    kg: Optional[PharmacyKG] = None,
 ) -> List[str]:
     """In contrastive utterances ('don't refill X, refill Y'), drop drugs appearing only in negated clauses."""
     if len(all_drugs) <= 1:
@@ -272,8 +208,8 @@ def _filter_negated_drugs(
     affirmed_drugs = []
     for d in all_drugs:
         terms = [d.lower()]
-        if drugs_cache:
-            terms.extend(bn.lower() for bn in drugs_cache.get(d.lower(), {}).get("brand_names", []))
+        if kg is not None:
+            terms.extend(bn.lower() for bn in kg.get_brands(d))
         in_affirmed = any(
             not _clause_has_negation(c) and any(re.search(rf"\b{re.escape(t)}\b", c) for t in terms)
             for c in clauses
@@ -344,64 +280,6 @@ def detect_intent(text: str) -> str:
     return "refill" if (extract_rx_id(text) and not negated) else "unknown"
 
 
-_USAN_STEMS = ("vastatin", "statin", "prazole", "pril", "sartan", "olol", "azole", "cillin", "mycin")
-
-
-def bisim_similarity(a: str, b: str) -> float:
-    """Kondrak & Dorr (2004) BI-SIM orthographic character-bigram alignment similarity (0.0-1.0)."""
-    s1, s2 = a.lower().strip(), b.lower().strip()
-    if not s1 or not s2:
-        return 0.0
-    if s1 == s2:
-        return 1.0
-    if len(s1) == 1 or len(s2) == 1:
-        return 1.0 if s1 == s2 else 0.0
-    bg1 = [s1[i : i + 2] for i in range(len(s1) - 1)]
-    bg2 = [s2[i : i + 2] for i in range(len(s2) - 1)]
-    m, n = len(bg1), len(bg2)
-    dp = [[0.0] * (n + 1) for _ in range(m + 1)]
-    for i in range(1, m + 1):
-        for j in range(1, n + 1):
-            sim = 1.0 if bg1[i - 1] == bg2[j - 1] else (0.5 if bg1[i - 1][0] == bg2[j - 1][0] or bg1[i - 1][1] == bg2[j - 1][1] else 0.0)
-            dp[i][j] = max(dp[i - 1][j], dp[i][j - 1], dp[i - 1][j - 1] + sim)
-    return dp[m][n] / max(m, n)
-
-
-def _phonetic_key(word: str) -> str:
-    """Lightweight Metaphone-style phonetic encoder for pharmaceutical names."""
-    w = re.sub(r"[^a-z]", "", word.lower())
-    if not w:
-        return ""
-    for old, new in (("ph", "f"), ("ck", "k"), ("ce", "se"), ("ci", "si"), ("cy", "sy"), ("x", "ks"), ("qu", "kw"), ("z", "s"), ("c", "k"), ("q", "k"), ("v", "f")):
-        w = w.replace(old, new)
-    # Keep leading vowel, drop interior vowels, collapse repeated consonants
-    head = w[0]
-    body = re.sub(r"[aeiouyh]", "", w[1:])
-    collapsed = re.sub(r"(.)\1+", r"\1", head + body)
-    return collapsed
-
-
-def poca_similarity(a: str, b: str) -> float:
-    """FDA POCA-style composite similarity: (BI-SIM + phonetic similarity) / 2 with USAN stem guard."""
-    s1, s2 = a.lower().strip(), b.lower().strip()
-    if not s1 or not s2:
-        return 0.0
-    if s1 == s2:
-        return 1.0
-    ortho = bisim_similarity(s1, s2)
-    p1, p2 = _phonetic_key(s1), _phonetic_key(s2)
-    phon = difflib.SequenceMatcher(None, p1, p2).ratio() if (p1 and p2) else 0.0
-    composite = (ortho + phon) / 2.0
-
-    # USAN stem guard: if both drugs share the same class suffix (e.g. -statin), require root similarity
-    for stem in _USAN_STEMS:
-        if s1.endswith(stem) and s2.endswith(stem) and len(s1) > len(stem) + 1 and len(s2) > len(stem) + 1:
-            root1, root2 = s1[: -len(stem)], s2[: -len(stem)]
-            if bisim_similarity(root1, root2) < 0.45:
-                return min(composite, 0.54)
-    return composite
-
-
 def resolve_drugs(
     text: str,
     known_drugs: List[str],
@@ -424,13 +302,14 @@ def resolve_drugs(
                 matched_surface_terms.append(brand)
                 remaining_text = re.sub(rf"\b{re.escape(brand)}\b", " ", remaining_text)
 
-    for d in known_drugs:
+    for d in sorted(known_drugs, key=len, reverse=True):
         if brand_to_generic and d in brand_to_generic:
             continue
         if re.search(rf"\b{re.escape(d)}\b", remaining_text):
             if d not in exact_hits:
                 exact_hits.append(d)
             matched_surface_terms.append(d)
+            remaining_text = re.sub(rf"\b{re.escape(d)}\b", " ", remaining_text)
 
     # Mask exact-hit tokens before running fuzzy matching so a clean LASA drug (e.g. "prednisone")
     # never falsely fuzzy-matches its twin ("prednisolone") from the same word span.
@@ -493,13 +372,14 @@ def process_caller_request(
     if intent == "unknown" and prior_intent:
         intent = prior_intent
 
-    known_drugs = list(dict.fromkeys(list(store.drugs_cache.keys()) + list(store.lasa_index.keys())))
-    best_drug, all_drugs = resolve_drugs(cleaned, known_drugs, brand_to_generic=store.brand_to_generic)
+    kg = store.kg
+    known_drugs = kg.all_known_drugs()
+    best_drug, all_drugs = resolve_drugs(cleaned, known_drugs, brand_to_generic=kg.brand_to_drug)
     if len(all_drugs) > 1 and intent != "dosage_info":
-        all_drugs = _filter_negated_drugs(cleaned, all_drugs, drugs_cache=store.drugs_cache)
+        all_drugs = _filter_negated_drugs(cleaned, all_drugs, kg=kg)
         best_drug = all_drugs[0] if all_drugs else best_drug
     if not best_drug and not rx_id:
-        layman_drug = _resolve_layman_drug(cleaned, ctx, store)
+        layman_drug = kg.resolve_layman_drugs(cleaned, [rx["drug_name"] for rx in ctx.prescriptions])
         if layman_drug:
             best_drug = layman_drug
             all_drugs = [layman_drug]
@@ -524,7 +404,7 @@ def process_caller_request(
     # Gate 1: Multiple conflicting drugs mentioned (LASA confusion or ambiguous refill)
     if len(all_drugs) > 1:
         is_lasa_pair = any(
-            any(t["other"] == other.lower() for t in store.lasa_index.get(d.lower(), []))
+            kg.is_lasa_pair(d, other)
             for i, d in enumerate(all_drugs)
             for other in all_drugs[i + 1 :]
         )
@@ -554,35 +434,35 @@ def process_caller_request(
     if not matched_rx and best_drug:
         matched_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == best_drug.lower()), None)
 
-    # Gate 2: LASA Check — curated ISMP pairs + dynamic FDA POCA (>= 0.65) against patient profile
+    # Gate 2: LASA Check — O(1) KG ISMP/POCA edges + dynamic POCA fallback ONLY for OOV drugs
     if not matched_rx and best_drug:
-        if best_drug.lower() in store.lasa_index:
-            for twin in store.lasa_index[best_drug.lower()]:
-                twin_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == twin["other"]), None)
-                if twin_rx:
-                    return req, SafetyDecision(
-                        action="lasa_disambiguate",
-                        drug_name=best_drug,
-                        rx_id=twin_rx["rx_id"],
-                        response_text=(
-                            f"I heard {best_drug}, which sounds similar to {twin['other']} {twin_rx['strength']} "
-                            f"on your profile. Please confirm which medication you need before I process anything."
-                        ),
-                        critical_tokens=[best_drug, twin["other"], twin_rx["strength"]],
-                    )
-        # Dynamic FDA POCA tripwire for LASA pairs not in the curated ISMP list (calibrated >= 0.65)
-        for rx in ctx.prescriptions:
-            if poca_similarity(best_drug, rx["drug_name"]) >= 0.65:
+        for twin in kg.get_lasa_neighbors(best_drug):
+            twin_rx = next((rx for rx in ctx.prescriptions if rx["drug_name"].lower() == twin.other), None)
+            if twin_rx:
                 return req, SafetyDecision(
                     action="lasa_disambiguate",
                     drug_name=best_drug,
-                    rx_id=rx["rx_id"],
+                    rx_id=twin_rx["rx_id"],
                     response_text=(
-                        f"I heard {best_drug}, which sounds similar to {rx['drug_name']} {rx['strength']} "
+                        f"I heard {best_drug}, which sounds similar to {twin.other} {twin_rx['strength']} "
                         f"on your profile. Please confirm which medication you need before I process anything."
                     ),
-                    critical_tokens=[best_drug, rx["drug_name"], rx["strength"]],
+                    critical_tokens=[best_drug, twin.other, twin_rx["strength"]],
                 )
+        # Dynamic FDA POCA tripwire ONLY when best_drug is out-of-formulary (not in PharmacyKG)
+        if kg.canonicalize(best_drug) is None:
+            for rx in ctx.prescriptions:
+                if poca_similarity(best_drug, rx["drug_name"]) >= 0.65:
+                    return req, SafetyDecision(
+                        action="lasa_disambiguate",
+                        drug_name=best_drug,
+                        rx_id=rx["rx_id"],
+                        response_text=(
+                            f"I heard {best_drug}, which sounds similar to {rx['drug_name']} {rx['strength']} "
+                            f"on your profile. Please confirm which medication you need before I process anything."
+                        ),
+                        critical_tokens=[best_drug, rx["drug_name"], rx["strength"]],
+                    )
 
     if not matched_rx:
         return req, SafetyDecision(
@@ -597,10 +477,10 @@ def process_caller_request(
     strength = matched_rx["strength"]
     rx_code = matched_rx["rx_id"]
 
-    # Gate 3: Allergy check (direct match + FDA EPC/RxClass + class cross-reactivity fallback)
-    drug_meta = store.drugs_cache.get(drug.lower(), {})
-    matched_allergy = _find_conflicting_allergy(ctx.allergies, drug, drug_meta=drug_meta)
-    if matched_allergy:
+    # Gate 3: Allergy check via 2-hop PharmacyKG AllergyGroup graph
+    allergy_conflict = kg.check_allergy_conflict(ctx.allergies, drug)
+    if allergy_conflict:
+        matched_allergy = allergy_conflict.allergen_input.lower()
         return req, SafetyDecision(
             action="blocked_allergy",
             rx_id=rx_code,
@@ -612,26 +492,22 @@ def process_caller_request(
             critical_tokens=[drug, strength, matched_allergy],
         )
 
-    # Handle dosage / warning info
+    # Handle dosage / warning info (fail-closed DDI lookup via PharmacyKG)
     if intent == "dosage_info":
-        warning = drug_meta.get("warnings", "")
-        interactions = drug_meta.get("interactions", "")
+        warning = kg.get_drug_meta(drug).get("warning", "")
         extra_drugs = [d for d in all_drugs if d.lower() != drug.lower()]
-        asks_interaction = (
-            bool(extra_drugs)
-            or any(kw in cleaned.lower() for kw in ("with it", "together", "interact", "interaction", "combine"))
-            or bool(
-                re.search(
-                    r"\bwith\s+(?!food\b|meals?\b|water\b|breakfast\b|dinner\b|milk\b|it\b)[a-z]{3,}",
-                    cleaned.lower(),
-                )
-            )
-        )
         guidance = warning
-        if interactions and asks_interaction:
-            already_covered = any(d.lower() in warning.lower() for d in extra_drugs)
-            if not warning or not already_covered:
-                guidance = interactions
+        if extra_drugs:
+            co_drug = extra_drugs[0]
+            ddi = kg.check_interaction(drug, co_drug)
+            if ddi is not None:
+                guidance = f"{warning} {ddi.guidance}".strip() if warning else ddi.guidance
+            else:
+                fail_closed = (
+                    f"I do not have verified interaction data for {drug} with {co_drug}. "
+                    "Please check with your pharmacist before taking them together."
+                )
+                guidance = f"{warning} {fail_closed}".strip() if warning else fail_closed
         return req, SafetyDecision(
             action="dosage_info",
             rx_id=rx_code,

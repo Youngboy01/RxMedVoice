@@ -7,14 +7,14 @@ Implements Manthan Gupta's Voice Agent Memory architecture:
 - Write audit logs after the fact.
 """
 
-import json
-import re
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
+
+from .knowledge_graph import PharmacyKG
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -32,43 +32,15 @@ class PharmacyMemoryStore:
         self.data_dir = data_dir or DATA_DIR
         self.db_path = self.data_dir / "pharmacy.db"
         self.patients: Dict[str, PatientContext] = {}
-        self.drugs_cache: Dict[str, dict] = {}
-        self.brand_to_generic: Dict[str, str] = {}
-        self.lasa_pairs: List[dict] = []
-        self.lasa_index: Dict[str, List[dict]] = {}
+        self.kg: Optional[PharmacyKG] = None
         self.preload_ms: float = 0.0
         self._audit_threads: List[threading.Thread] = []
 
     def preload(self) -> float:
-        """Hydrate all patient state, drug metadata, and LASA pairs off the critical path."""
+        """Hydrate all patient state and the compiled PharmacyKG off the critical path."""
         t0 = time.perf_counter()
 
-        self.drugs_cache = json.loads((self.data_dir / "drugs_cache.json").read_text(encoding="utf-8"))
-        self.brand_to_generic = {}
-        for generic, meta in self.drugs_cache.items():
-            for bn in meta.get("brand_names", []):
-                self.brand_to_generic[bn.lower()] = generic.lower()
-        self.lasa_pairs = json.loads((self.data_dir / "lasa_pairs.json").read_text(encoding="utf-8"))
-
-        self.lasa_index = {}
-
-        def _add_lasa_edge(x: str, y: str, risk: str) -> None:
-            if not x or not y or x == y:
-                return
-            bucket = self.lasa_index.setdefault(x, [])
-            if not any(entry["other"] == y for entry in bucket):
-                bucket.append({"other": y, "risk": risk})
-
-        for pair in self.lasa_pairs:
-            a, b = pair["drug_a"].lower(), pair["drug_b"].lower()
-            risk = pair["risk"]
-            _add_lasa_edge(a, b, risk)
-            _add_lasa_edge(b, a, risk)
-            canon_a = self.brand_to_generic.get(a, a)
-            canon_b = self.brand_to_generic.get(b, b)
-            if (canon_a, canon_b) != (a, b):
-                _add_lasa_edge(canon_a, canon_b, risk)
-                _add_lasa_edge(canon_b, canon_a, risk)
+        self.kg = PharmacyKG.load(self.data_dir / "pharmacy_kg.json")
 
         conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
@@ -187,58 +159,8 @@ class PharmacyMemoryStore:
         self._audit_threads = [t for t in self._audit_threads if t.is_alive()]
 
     def build_stt_keywords(self, patient_id: Optional[str] = None, max_variants: int = 500) -> List[str]:
-        """Build a two-tier Gradium STT keyword list from RAM (<1 ms).
-
-        Tier 1: Patient's active Rx drugs, allergies, and symmetric LASA pairs.
-        Tier 2: Cached formulary & common OTC interaction drugs up to Gradium's 500-variant cap.
-        Multi-word/hyphenated names are split into single tokens with lowercase + Title-case forms.
-        """
-        tier1_names: List[str] = []
+        """Build a two-tier Gradium STT keyword list from RAM (<1 ms) via PharmacyKG."""
+        if self.kg is None:
+            return []
         ctx = self.get_patient(patient_id) if patient_id else None
-        if ctx:
-            for rx in ctx.prescriptions:
-                drug = rx.get("drug_name", "")
-                if drug:
-                    tier1_names.append(drug)
-                    for bn in self.drugs_cache.get(drug.lower(), {}).get("brand_names", []):
-                        tier1_names.append(bn)
-                    for entry in self.lasa_index.get(drug.lower(), []):
-                        tier1_names.append(entry["other"])
-            raw_allergies = (
-                re.split(r"[,;]+", ctx.allergies)
-                if isinstance(ctx.allergies, str)
-                else list(ctx.allergies)
-            )
-            for allergy in raw_allergies:
-                allergy = allergy.strip()
-                if allergy and allergy.lower() != "nkda":
-                    tier1_names.append(allergy)
-
-        tier2_names: List[str] = list(self.drugs_cache.keys()) + list(self.brand_to_generic.keys()) + [
-            "ibuprofen",
-            "acetaminophen",
-            "aspirin",
-            "naproxen",
-            "diphenhydramine",
-        ]
-
-        variants: List[str] = []
-        seen = set()
-
-        def _add_name(raw: str) -> None:
-            for tok in re.findall(r"[a-zA-Z0-9]+", raw):
-                if len(tok) < 3:
-                    continue
-                for form in (tok.lower(), tok.capitalize()):
-                    if form not in seen:
-                        seen.add(form)
-                        variants.append(form)
-                        if len(variants) >= max_variants:
-                            return
-
-        for name in tier1_names + tier2_names:
-            _add_name(name)
-            if len(variants) >= max_variants:
-                break
-
-        return variants[:max_variants]
+        return self.kg.get_stt_boost_terms(ctx, max_variants=max_variants)
