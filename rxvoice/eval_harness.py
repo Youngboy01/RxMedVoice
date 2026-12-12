@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
 
+from .build_data import init_sqlite_db
 from .gradium_bridge import GradiumBridge, check_critical_tokens
 from .memory_store import PharmacyMemoryStore
 from .normalizer import ClinicalNormalizer
@@ -209,6 +210,13 @@ def run_4layer_eval(
 
     rows = []
     for case in DEFAULT_EVAL_CASES:
+        # Flush background audit writers before resetting SQLite state per independent scenario
+        # so independent eval cases (e.g. eval-01 and eval-07 on RX-4092) do not collide on
+        # the Pro-DUR same-day early-refill guard or Windows file locks.
+        store.flush_audit_logs()
+        init_sqlite_db(store.db_path)
+        store.refresh_patient(case.patient_id)
+
         # Layer 1: Caller Audio -> STT
         stt_ms = 0.0
         if bridge and use_audio:

@@ -25,6 +25,7 @@ def init_sqlite_db(db_path: Path):
         CREATE TABLE patients (
             patient_id TEXT PRIMARY KEY,
             full_name TEXT NOT NULL,
+            dob TEXT NOT NULL DEFAULT '',
             allergies TEXT NOT NULL
         );
 
@@ -37,6 +38,7 @@ def init_sqlite_db(db_path: Path):
             refills_remaining INTEGER NOT NULL,
             status TEXT NOT NULL,
             last_filled TEXT NOT NULL,
+            days_supply INTEGER NOT NULL DEFAULT 30,
             FOREIGN KEY(patient_id) REFERENCES patients(patient_id)
         );
 
@@ -52,21 +54,31 @@ def init_sqlite_db(db_path: Path):
     )
 
     patients = [
-        ("P-101", "Priya Raman", "NKDA"),
-        ("P-102", "Marcus Vance", "Penicillin"),
-        ("P-103", "Elena Rostova", "NKDA"),
+        ("P-101", "Priya Raman", "1985-04-12", "NKDA"),
+        ("P-102", "Marcus Vance", "1978-09-23", "Penicillin"),
+        ("P-103", "Elena Rostova", "1962-11-30", "NKDA"),
     ]
-    cur.executemany("INSERT INTO patients VALUES (?, ?, ?)", patients)
+    cur.executemany(
+        "INSERT INTO patients (patient_id, full_name, dob, allergies) VALUES (?, ?, ?, ?)",
+        patients,
+    )
 
     prescriptions = [
-        ("RX-4092", "P-101", "apixaban", "5 mg", "Take 1 tablet PO BID", 2, "active", "2026-11-10"),
-        ("RX-4093", "P-101", "atorvastatin", "20 mg", "Take 1 tablet PO nocte", 3, "active", "2026-11-05"),
-        ("RX-5101", "P-102", "hydroxyzine", "25 mg", "Take 1 tablet PO PRN", 1, "active", "2026-11-12"),
-        ("RX-5102", "P-102", "amoxicillin-clavulanate", "875 mg/125 mg", "Take 1 tablet PO BID x 7 days", 0, "expired", "2026-10-01"),
-        ("RX-6201", "P-103", "prednisone", "10 mg", "Take 1 tablet PO QD", 1, "active", "2026-11-18"),
-        ("RX-6202", "P-103", "metformin", "500 mg", "Take 1 tablet PO qHS", 0, "active", "2026-11-01"),
+        ("RX-4092", "P-101", "apixaban", "5 mg", "Take 1 tablet PO BID", 2, "active", "-28 days", 30),
+        ("RX-4093", "P-101", "atorvastatin", "20 mg", "Take 1 tablet PO nocte", 3, "active", "-28 days", 30),
+        ("RX-5101", "P-102", "hydroxyzine", "25 mg", "Take 1 tablet PO PRN", 1, "active", "-28 days", 30),
+        ("RX-5102", "P-102", "amoxicillin-clavulanate", "875 mg/125 mg", "Take 1 tablet PO BID x 7 days", 0, "expired", "-60 days", 30),
+        ("RX-6201", "P-103", "prednisone", "10 mg", "Take 1 tablet PO QD", 1, "active", "-28 days", 30),
+        ("RX-6202", "P-103", "metformin", "500 mg", "Take 1 tablet PO qHS", 0, "active", "-28 days", 30),
     ]
-    cur.executemany("INSERT INTO prescriptions VALUES (?, ?, ?, ?, ?, ?, ?, ?)", prescriptions)
+    cur.executemany(
+        """
+        INSERT INTO prescriptions
+            (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now', ?), ?)
+        """,
+        prescriptions,
+    )
     conn.commit()
     conn.close()
 

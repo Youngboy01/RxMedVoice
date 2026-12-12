@@ -239,14 +239,20 @@ class TestRxVoiceCore(unittest.TestCase):
         _, lasa_dec = process_caller_request("Can I refill my metronidazole?", "P-103", store)
         self.assertEqual(lasa_dec.action, "lasa_disambiguate")
 
-        # 3. Generalized direct & class allergy gate
-        store.patients["P-101"].allergies = "Sulfa, Atorvastatin"
+        # 3. Generalized direct & class allergy gate (persisted in SQLite for Gate 3b freshness sync)
+        conn = sqlite3.connect(store.db_path)
+        conn.execute("UPDATE patients SET allergies = 'Sulfa, Atorvastatin' WHERE patient_id = 'P-101'")
+        conn.commit()
+        conn.close()
         _, allergy_dec = process_caller_request("Please refill my atorvastatin.", "P-101", store)
         self.assertEqual(allergy_dec.action, "blocked_allergy")
         self.assertIn("atorvastatin", allergy_dec.response_text.lower())
 
         # 4. Singular/plural refill grammar ("1 refill remaining") + background audit log
-        store.patients["P-101"].allergies = "NKDA"
+        conn = sqlite3.connect(store.db_path)
+        conn.execute("UPDATE patients SET allergies = 'NKDA' WHERE patient_id = 'P-101'")
+        conn.commit()
+        conn.close()
         _, refill_dec = process_caller_request("Please refill my apixaban RX-4092.", "P-101", store)
         self.assertEqual(refill_dec.action, "refill_confirmed")
         self.assertIn("1 refill remaining.", refill_dec.response_text)
@@ -322,8 +328,8 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(detect_intent("My doctor said don't stop my prednisone, can I refill it?"), "refill")
         # 3. Action-scoped polarity ("don't refill ... check status") -> status
         self.assertEqual(detect_intent("Actually don't refill my apixaban today, just check its status"), "status")
-        # 4. Interrogative negation ("Should I not take...") -> dosage_info
-        self.assertEqual(detect_intent("Should I not take ibuprofen with apixaban?"), "dosage_info")
+        # 4. Interrogative negation ("Should I not take...") -> interaction_query
+        self.assertEqual(detect_intent("Should I not take ibuprofen with apixaban?"), "interaction_query")
         # 5. Double negation ("Wait, don't cancel my refill!") -> unknown (safe clarify_intent)
         self.assertEqual(detect_intent("Wait, don't cancel my refill!"), "unknown")
         # 6. Domain pseudo-negation ("no refills left ... check") -> status
@@ -451,12 +457,17 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(brand_dec.drug_name, "apixaban")
         store.flush_audit_logs()
 
-        # 5. Dynamic Gate 2 POCA LASA tripwire ONLY for out-of-formulary drugs (dopamine vs dobutamine)
+        # 5. Dynamic Gate 3f POCA LASA tripwire ONLY for out-of-formulary drugs (dopamine vs dobutamine)
+        import sqlite3
         self.assertIsNone(store.kg.canonicalize("dopamine"))
         store.kg._all_known_drugs_cache.append("dopamine")
-        store.patients["P-103"].prescriptions.append(
-            {"rx_id": "RX-8888", "patient_id": "P-103", "drug_name": "dobutamine", "strength": "250 mg", "sig": "IV", "refills_remaining": 1, "status": "active", "last_filled": "2026-11-01"}
+        conn = sqlite3.connect(store.db_path)
+        conn.execute(
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-8888', 'P-103', 'dobutamine', '250 mg', 'IV', 1, 'active', date('now', '-28 days'), 30)"
         )
+        conn.commit()
+        conn.close()
         _, dyn_lasa = process_caller_request("Please refill my dopamine.", "P-103", store)
         self.assertEqual(dyn_lasa.action, "lasa_disambiguate")
 
@@ -618,9 +629,14 @@ class TestRxVoiceCore(unittest.TestCase):
         known = store.kg.all_known_drugs()
         _, cel_drugs = resolve_drugs("Please refill my Celebrex", known, brand_to_generic=store.kg.brand_to_drug)
         self.assertEqual(cel_drugs, ["celecoxib"])
-        store.patients["P-103"].prescriptions.append(
-            {"rx_id": "RX-7777", "patient_id": "P-103", "drug_name": "citalopram", "strength": "20 mg", "sig": "PO QD", "refills_remaining": 1, "status": "active", "last_filled": "2026-11-01"}
+        import sqlite3
+        conn = sqlite3.connect(store.db_path)
+        conn.execute(
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-7777', 'P-103', 'citalopram', '20 mg', 'PO QD', 1, 'active', date('now', '-28 days'), 30)"
         )
+        conn.commit()
+        conn.close()
         _, cel_lasa = process_caller_request("Please refill my Celebrex", "P-103", store)
         self.assertEqual(cel_lasa.action, "lasa_disambiguate")
 
