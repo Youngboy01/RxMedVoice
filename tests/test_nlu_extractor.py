@@ -295,7 +295,7 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
         return base
 
     @patch("requests.Session.post")
-    def test_nvidia_nim_primary_success_payload_and_zero_phi(self, mock_post):
+    def test_gemini_primary_success_payload_and_zero_phi(self, mock_post):
         mock_post.return_value = _mock_openai_response(self._valid_frame_payload())
         neural = NeuralNLUExtractor(
             nvidia_api_key="nv-test-key",
@@ -309,7 +309,7 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
             patient_rx_ids=["RX-4092"],
         )
 
-        self.assertEqual(frame.source, "nvidia_nim")
+        self.assertEqual(frame.source, "gemini")
         self.assertEqual(frame.intent, "refill")
         self.assertEqual(frame.rx_id, "RX-4092")
         self.assertEqual(frame.target_drugs, ["apixaban"])
@@ -317,13 +317,12 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
         self.assertEqual(mock_post.call_count, 1)
 
         args, kwargs = mock_post.call_args
-        self.assertIn("integrate.api.nvidia.com/v1/chat/completions", args[0])
+        self.assertIn("generativelanguage.googleapis.com/v1beta/openai/chat/completions", args[0])
         self.assertEqual(kwargs["timeout"], (0.4, 1.8))
         payload = kwargs["json"]
-        self.assertEqual(payload["model"], DEFAULT_NVIDIA_MODEL)
+        self.assertEqual(payload["model"], DEFAULT_GEMINI_MODEL)
         self.assertEqual(payload["max_tokens"], 384)
-        self.assertIs(payload["stream"], False)
-        self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(payload["reasoning_effort"], "minimal")
         self.assertEqual(payload["response_format"]["type"], "json_schema")
         self.assertIs(payload["response_format"]["json_schema"]["strict"], True)
 
@@ -335,13 +334,13 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
         self.assertNotIn("allerg", user_msg.lower())
 
     @patch("requests.Session.post")
-    def test_nim_429_failover_to_gemini_and_circuit_bypass(self, mock_post):
+    def test_gemini_429_failover_to_nim_and_circuit_bypass(self, mock_post):
         clock = _ManualClock(200.0)
-        gemini_ok = _mock_openai_response(self._valid_frame_payload())
+        nim_ok = _mock_openai_response(self._valid_frame_payload())
         mock_post.side_effect = [
             _mock_error_response(429, headers={"Retry-After": "45"}),
-            gemini_ok,
-            gemini_ok,
+            nim_ok,
+            nim_ok,
         ]
         neural = NeuralNLUExtractor(
             nvidia_api_key="nv-test-key",
@@ -350,38 +349,39 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
         )
         hybrid = HybridNLUExtractor(kg=self.kg, neural=neural)
 
-        # Turn 1: NIM 429 -> immediately trips NIM OPEN -> cascades to Gemini
+        # Turn 1: Gemini 429 -> immediately trips Gemini OPEN -> cascades to NVIDIA NIM
         frame1 = hybrid.extract("Refill my apixaban 2.5 mg RX-4092")
-        self.assertEqual(frame1.source, "gemini")
+        self.assertEqual(frame1.source, "nvidia_nim")
         self.assertEqual(mock_post.call_count, 2)
 
-        # Verify Gemini payload
-        gm_args, gm_kwargs = mock_post.call_args_list[1]
-        self.assertIn("generativelanguage.googleapis.com/v1beta/openai/chat/completions", gm_args[0])
-        self.assertEqual(gm_kwargs["json"]["model"], DEFAULT_GEMINI_MODEL)
-        self.assertEqual(gm_kwargs["json"]["max_tokens"], 384)
-        self.assertEqual(gm_kwargs["json"]["reasoning_effort"], "minimal")
-        self.assertEqual(gm_kwargs["timeout"], (0.4, 1.8))
+        # Verify NVIDIA NIM fallback payload
+        nim_args, nim_kwargs = mock_post.call_args_list[1]
+        self.assertIn("integrate.api.nvidia.com/v1/chat/completions", nim_args[0])
+        self.assertEqual(nim_kwargs["json"]["model"], DEFAULT_NVIDIA_MODEL)
+        self.assertEqual(nim_kwargs["json"]["max_tokens"], 384)
+        self.assertIs(nim_kwargs["json"]["stream"], False)
+        self.assertEqual(nim_kwargs["json"]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertEqual(nim_kwargs["timeout"], (0.4, 1.8))
 
-        # Turn 2: NIM circuit is OPEN -> NIM skipped (0 HTTP calls to NIM), Gemini still tried
+        # Turn 2: Gemini circuit is OPEN -> Gemini skipped (0 HTTP calls to Gemini), NIM still tried
         frame2 = hybrid.extract("Refill my apixaban 2.5 mg RX-4092")
-        self.assertEqual(frame2.source, "gemini")
+        self.assertEqual(frame2.source, "nvidia_nim")
         self.assertEqual(mock_post.call_count, 3)
 
         # Verify zero-PHI structured warning logs emitted for both 429 and circuit_open
         self.assertEqual(len(self.handler.records), 2)
         rec1, rec2 = self.handler.records
         self.assertEqual(rec1.levelno, logging.WARNING)
-        self.assertEqual(rec1.provider, "nvidia_nim")
-        self.assertEqual(rec1.model, DEFAULT_NVIDIA_MODEL)
+        self.assertEqual(rec1.provider, "gemini")
+        self.assertEqual(rec1.model, DEFAULT_GEMINI_MODEL)
         self.assertEqual(rec1.error_type, "rate_limited")
         self.assertEqual(rec1.http_status, 429)
         self.assertEqual(rec1.circuit_state, "OPEN")
-        self.assertEqual(rec1.fallback_to, "gemini")
+        self.assertEqual(rec1.fallback_to, "nvidia_nim")
 
         self.assertEqual(rec2.error_type, "circuit_open")
         self.assertEqual(rec2.circuit_state, "OPEN")
-        self.assertEqual(rec2.fallback_to, "gemini")
+        self.assertEqual(rec2.fallback_to, "nvidia_nim")
 
         # Zero PHI in formatted log messages
         for rec in self.handler.records:
@@ -390,10 +390,10 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
             self.assertNotIn("apixaban", msg)
 
     @patch("requests.Session.post")
-    def test_nim_timeout_failover_to_gemini_then_deterministic(self, mock_post):
+    def test_gemini_timeout_failover_to_nim_then_deterministic(self, mock_post):
         mock_post.side_effect = [
-            requests.Timeout("NIM timed out"),
             requests.Timeout("Gemini timed out"),
+            requests.Timeout("NIM timed out"),
         ]
         neural = NeuralNLUExtractor(
             nvidia_api_key="nv-test-key",
@@ -410,10 +410,10 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
 
         # Verify both failures logged with zero PHI
         self.assertEqual(len(self.handler.records), 2)
-        self.assertEqual(self.handler.records[0].provider, "nvidia_nim")
+        self.assertEqual(self.handler.records[0].provider, "gemini")
         self.assertEqual(self.handler.records[0].error_type, "timeout")
-        self.assertEqual(self.handler.records[0].fallback_to, "gemini")
-        self.assertEqual(self.handler.records[1].provider, "gemini")
+        self.assertEqual(self.handler.records[0].fallback_to, "nvidia_nim")
+        self.assertEqual(self.handler.records[1].provider, "nvidia_nim")
         self.assertEqual(self.handler.records[1].error_type, "timeout")
         self.assertEqual(self.handler.records[1].fallback_to, "deterministic")
 
@@ -443,7 +443,7 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
         )
         hybrid = HybridNLUExtractor(kg=self.kg, neural=neural)
         frame = hybrid.extract("Refill my apixaban 2.5 mg RX-4092")
-        self.assertEqual(frame.source, "gemini")
+        self.assertEqual(frame.source, "nvidia_nim")
         self.assertEqual(self.handler.records[0].error_type, "invalid_json")
 
     def test_per_thread_session_keep_alive_isolation(self):

@@ -3,9 +3,9 @@ nlu_extractor.py
 Pluggable, schema-constrained, zero-PHI NLU extractor for RxVoice.
 
 Cascading extraction chain:
-  1. NVIDIA NIM (nvidia/nemotron-3.5-bolt-e4b) with per-thread keep-alive Session
-  2. Google Gemini (gemini-3.5-flash-lite) fallback
-  3. Hardened DeterministicNLUExtractor (< 1 ms offline/CI fallback)
+  1. Google Gemini (gemini-3.5-flash-lite) primary with per-thread keep-alive Session
+  2. NVIDIA NIM (nvidia/nemotron-3.5-bolt-e4b) secondary fallback
+  3. Hardened DeterministicNLUExtractor (< 10 ms offline/CI fallback)
 All neural outputs pass through deterministic post_validate_nlu_frame() before
 reaching clinical safety gates. Zero patient PHI is ever sent externally or logged.
 """
@@ -1257,9 +1257,45 @@ class NeuralNLUExtractor:
         raw_transcript: str,
         prior_intent: Optional[str] = None,
     ) -> Optional[NLUFrame]:
-        """Attempt NVIDIA NIM primary, then ALWAYS cascade to Google Gemini if configured."""
+        """Attempt Google Gemini primary, then ALWAYS cascade to NVIDIA NIM if configured."""
         self._thread_local.last_fallback_reason = None
         user_content = self._build_user_content(raw_transcript, prior_intent)
+
+        if self.gemini_api_key:
+            gemini_url = f"{self.gemini_base_url.rstrip('/')}/chat/completions"
+            gemini_headers = {
+                "Authorization": f"Bearer {self.gemini_api_key}",
+                "Content-Type": "application/json",
+            }
+            gemini_payload = {
+                "model": self.gemini_model,
+                "messages": [
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "user", "content": user_content},
+                ],
+                "temperature": 0.0,
+                "max_tokens": 384,
+                "reasoning_effort": "minimal",
+                "response_format": {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "rxvoice_nlu_frame",
+                        "strict": True,
+                        "schema": NLU_JSON_SCHEMA,
+                    },
+                },
+            }
+            fallback_to = "nvidia_nim" if self.nvidia_api_key else "deterministic"
+            frame = self._call_provider(
+                provider="gemini",
+                model=self.gemini_model,
+                url=gemini_url,
+                headers=gemini_headers,
+                payload=gemini_payload,
+                fallback_to=fallback_to,
+            )
+            if frame is not None:
+                return frame
 
         if self.nvidia_api_key:
             nim_url = f"{self.nvidia_base_url.rstrip('/')}/chat/completions"
@@ -1287,48 +1323,12 @@ class NeuralNLUExtractor:
                     },
                 },
             }
-            fallback_to = "gemini" if self.gemini_api_key else "deterministic"
             frame = self._call_provider(
                 provider="nvidia_nim",
                 model=self.nvidia_model,
                 url=nim_url,
                 headers=nim_headers,
                 payload=nim_payload,
-                fallback_to=fallback_to,
-            )
-            if frame is not None:
-                return frame
-
-        if self.gemini_api_key:
-            gemini_url = f"{self.gemini_base_url.rstrip('/')}/chat/completions"
-            gemini_headers = {
-                "Authorization": f"Bearer {self.gemini_api_key}",
-                "Content-Type": "application/json",
-            }
-            gemini_payload = {
-                "model": self.gemini_model,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_content},
-                ],
-                "temperature": 0.0,
-                "max_tokens": 384,
-                "reasoning_effort": "minimal",
-                "response_format": {
-                    "type": "json_schema",
-                    "json_schema": {
-                        "name": "rxvoice_nlu_frame",
-                        "strict": True,
-                        "schema": NLU_JSON_SCHEMA,
-                    },
-                },
-            }
-            frame = self._call_provider(
-                provider="gemini",
-                model=self.gemini_model,
-                url=gemini_url,
-                headers=gemini_headers,
-                payload=gemini_payload,
                 fallback_to="deterministic",
             )
             if frame is not None:
