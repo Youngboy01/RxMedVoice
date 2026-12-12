@@ -315,6 +315,57 @@ class TestLayer4TypedVerifiers(unittest.TestCase):
         )
         self.assertTrue(ok_nkda)
 
+    def test_compact_id_stt_chunking_and_adversarial_guards(self) -> None:
+        # 1. Real Gradium STT chunking patterns for Rx-IDs & >=4-digit bare IDs MUST PASS
+        ok_gate_c, missing_gate_c = check_critical_tokens(
+            "hi, I need a refill on my Apixaban 5 milligrams, prescription R, X-4, 092.",
+            ["apixaban", "4092", "RX-4092"],
+            kg=self.kg,
+        )
+        self.assertTrue(ok_gate_c, f"Unexpected missing: {missing_gate_c}")
+
+        for stt_rx in (
+            "Refilled prescription RX 40-92.",
+            "Refilled prescription RX 40 92.",
+            "Refilled prescription RX 4,092.",
+            "Refilled prescription R, X, 4, 0, 9, 2.",
+        ):
+            ok_rx, missing_rx = check_critical_tokens(stt_rx, ["RX-4092"], kg=self.kg)
+            self.assertTrue(ok_rx, f"Failed on {stt_rx!r}: missing={missing_rx}")
+
+        # 2. Real STT chunking for 10/11-digit phone numbers MUST PASS
+        for stt_phone, tok in (
+            ("Call 1-800-222-1222 immediately.", "1-800-222-1222"),
+            ("Call 1, 800, 222, 1222 immediately.", "1-800-222-1222"),
+            ("Call (415) 555-0142 for questions.", "415-555-0142"),
+            ("Call 415, 555, 0142 for questions.", "415-555-0142"),
+        ):
+            ok_ph, missing_ph = check_critical_tokens(stt_phone, [tok], kg=self.kg)
+            self.assertTrue(ok_ph, f"Failed on {stt_phone!r}: missing={missing_ph}")
+
+        # 3. Adversarial guards: compact_id MUST NEVER weaken prefix, decimal, unit, short-count, or date checks
+        # Missing Rx prefix still fails Verifier 3
+        ok_no_pfx, _ = check_critical_tokens("Confirmed for 4, 092.", ["RX-4092"], kg=self.kg)
+        self.assertFalse(ok_no_pfx)
+
+        # Decimal & dose verifiers NEVER use compact_id
+        ok_dec_split, _ = check_critical_tokens("Take 2, 5 milligrams.", ["2.5 mg"], kg=self.kg)
+        self.assertFalse(ok_dec_split)
+        ok_dec_10x, _ = check_critical_tokens("Take 50 milligrams, 0 refills.", ["0.5 mg"], kg=self.kg)
+        self.assertFalse(ok_dec_10x)
+        ok_unit_1000x, _ = check_critical_tokens("Take 50 milligrams.", ["50 mcg"], kg=self.kg)
+        self.assertFalse(ok_unit_1000x)
+
+        # Short (<4-digit) bare integers must NOT falsely match across multi-digit comma splits
+        ok_short_bleed, _ = check_critical_tokens("Refill 2, 30-day supply.", ["230"], kg=self.kg)
+        self.assertFalse(ok_short_bleed)
+
+        # Calendar date comma ("December 20, 2026") must NOT glue day + year into "202026"
+        ok_date_glue, _ = check_critical_tokens("Eligible on December 20, 2026.", ["202026"], kg=self.kg)
+        self.assertFalse(ok_date_glue)
+        ok_date_valid, _ = check_critical_tokens("Eligible on December 20, 2026.", ["2026-12-20"], kg=self.kg)
+        self.assertTrue(ok_date_valid)
+
 
 class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
     @classmethod
@@ -369,6 +420,7 @@ class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
             mock_stream.assert_called_once()
             self.assertTrue(res.layer4_passed)
             self.assertAlmostEqual(res.ttfa_ms, 420.5, places=1)
+            self.assertGreater(res.normalize_ms, 0.0)
 
         # Audio sanity gate: duration < 0.3s must fail Layer 4 even if STT text matches
         with patch.object(bridge, "tts_stream_wav", return_value=(short_wav, 100.0, 200.0)), patch.object(

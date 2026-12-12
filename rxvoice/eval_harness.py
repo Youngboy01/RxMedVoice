@@ -476,9 +476,10 @@ def run_single_live_smoke(
         verify_mode="sync",
     )
     l4_total_ms = (time.perf_counter() - l4_t0) * 1000.0
+    tel.normalizer_ms = synth.normalize_ms
     tel.tts_ttfa_ms = synth.ttfa_ms
     tel.tts_total_ms = synth.tts_ms
-    tel.l4_stt_ms = max(0.0, l4_total_ms - synth.tts_ms)
+    tel.l4_stt_ms = max(0.0, l4_total_ms - synth.tts_ms - synth.normalize_ms)
     tel.l4_passed = synth.layer4_passed and synth.duration_sec >= 0.3
     tel.total_turn_ms = (time.perf_counter() - outer_t0) * 1000.0
 

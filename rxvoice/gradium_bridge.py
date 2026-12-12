@@ -43,6 +43,7 @@ class SynthesisResult:
     retried_with_phonetics: bool
     duration_sec: float
     ttfa_ms: float = 0.0
+    normalize_ms: float = 0.0
 
 
 def wav_duration_seconds(wav_bytes: bytes) -> float:
@@ -217,9 +218,20 @@ def _verify_date_token(t: str, low: str, decimal_norm: str, compact: str, compac
     return (month_ok and day_ok and year_ok) or (t in low)
 
 
-def _verify_rx_id_token(prefix: str, digits: str, low: str, compact: str, compact_space: str) -> bool:
+def _verify_rx_id_token(
+    prefix: str,
+    digits: str,
+    low: str,
+    compact: str,
+    compact_space: str,
+    compact_id: str = "",
+) -> bool:
     digit_re = rf"(?<!\d){re.escape(digits)}(?!\d)"
-    digits_ok = bool(re.search(digit_re, compact) or re.search(digit_re, compact_space))
+    digits_ok = bool(
+        re.search(digit_re, compact)
+        or re.search(digit_re, compact_space)
+        or (compact_id and re.search(digit_re, compact_id))
+    )
     if not digits_ok:
         return False
 
@@ -258,6 +270,7 @@ def _verify_dose_or_numeric_token(
     decimal_norm: str,
     compact: str,
     compact_space: str,
+    compact_id: str = "",
 ) -> bool:
     t_norm = t.replace("\u00b5g", "mcg").replace("\u03bcg", "mcg")
     matches = list(_DOSE_ITEM_RE.finditer(t_norm))
@@ -286,6 +299,7 @@ def _verify_dose_or_numeric_token(
                     re.search(num_pat, decimal_norm)
                     or re.search(num_pat, compact)
                     or re.search(num_pat, compact_space)
+                    or (len(num_str) >= 4 and compact_id and re.search(num_pat, compact_id))
                 ):
                     return False
     return True
@@ -328,6 +342,21 @@ def check_critical_tokens(
         lambda m: re.sub(r"\s+", "", m.group(1)),
         spoken_digits,
     )
+    # View 4: compact_id (used strictly for >=7-digit phones, Rx-IDs, and >=4-digit bare IDs;
+    # collapses STT-chunked multi-digit runs like "4, 092", "40-92", "(415) 555-0142" while
+    # never crossing calendar date boundaries or words, and never used for doses/decimals/<4-digit counts)
+    date_guarded = re.sub(
+        r"\b(january|february|march|april|may|june|july|august|september|october|november|december)"
+        r"\s+(\d{1,2})\s*,\s*(\d{4})\b",
+        r"\1 \2 year \3",
+        spoken_digits,
+    )
+    phone_unwrapped = re.sub(r"\((\d{3})\)\s*", r"\1-", date_guarded)
+    compact_id = re.sub(
+        r"(?<!\d)(\d+(?:[\s,-]+\d+)+)(?!\d)",
+        lambda m: re.sub(r"[\s,-]+", "", m.group(1)),
+        phone_unwrapped,
+    )
 
     words = re.findall(r"[a-z]+", low)
     words_set = set(words)
@@ -353,21 +382,26 @@ def check_critical_tokens(
         # Verifier 2: Emergency / Phone Verifier
         digits_only = re.sub(r"\D", "", t)
         has_letters = bool(re.search(r"[a-z]", t))
-        if t in ("911", "988") or (not has_letters and len(digits_only) >= 7):
+        if t in ("911", "988"):
             if not re.search(rf"(?<!\d){re.escape(digits_only)}(?!\d)", compact):
+                missing.append(tok)
+            continue
+        if not has_letters and len(digits_only) >= 7:
+            digit_pat = rf"(?<!\d){re.escape(digits_only)}(?!\d)"
+            if not (re.search(digit_pat, compact) or re.search(digit_pat, compact_id)):
                 missing.append(tok)
             continue
 
         # Verifier 3: Alphanumeric Rx-ID Verifier
         rx_m = _RX_ID_RE.match(t)
         if rx_m:
-            if not _verify_rx_id_token(rx_m.group(1), rx_m.group(2), low, compact, compact_space):
+            if not _verify_rx_id_token(rx_m.group(1), rx_m.group(2), low, compact, compact_space, compact_id):
                 missing.append(tok)
             continue
 
         # Verifier 4: Atomic Decimal & Unit-Bound Dose Verifier
         if re.search(r"\d", t):
-            if not _verify_dose_or_numeric_token(t, decimal_norm, compact, compact_space):
+            if not _verify_dose_or_numeric_token(t, decimal_norm, compact, compact_space, compact_id):
                 missing.append(tok)
             continue
 
@@ -749,7 +783,9 @@ class GradiumBridge:
                         kw_list.append(variant)
         verify_keywords = kw_list[:500] or None
 
+        norm_t0 = time.perf_counter()
         spoken = self.normalizer.normalize(raw_text, use_phonetics=False)
+        normalize_ms = (time.perf_counter() - norm_t0) * 1000.0
         wav_bytes, ttfa_ms, tts_ms = self._synthesize_once(
             spoken, voice_id=voice_id, padding_bonus=0.0, use_streaming=use_streaming
         )
@@ -789,6 +825,7 @@ class GradiumBridge:
                 retried_with_phonetics=False,
                 duration_sec=duration_sec,
                 ttfa_ms=ttfa_ms,
+                normalize_ms=normalize_ms,
             )
 
         # Synchronous verification ("sync")
@@ -803,9 +840,11 @@ class GradiumBridge:
                 if not re.search(r"\d", m) and m.lower() in self.normalizer.phonetic_lexicon
             ]
             if missing_drugs:
+                retry_norm_t0 = time.perf_counter()
                 retry_spoken = self.normalizer.normalize(
                     raw_text, use_phonetics=True, phonetic_targets=missing_drugs
                 )
+                normalize_ms += (time.perf_counter() - retry_norm_t0) * 1000.0
                 retry_padding = 0.6
             else:
                 retry_spoken = spoken
@@ -852,4 +891,5 @@ class GradiumBridge:
             retried_with_phonetics=retried_with_phonetics,
             duration_sec=duration_sec,
             ttfa_ms=ttfa_ms,
+            normalize_ms=normalize_ms,
         )
