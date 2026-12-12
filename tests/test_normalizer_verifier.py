@@ -250,6 +250,41 @@ class TestLayer4TypedVerifiers(unittest.TestCase):
         )
         self.assertTrue(ok_em, f"Unexpected missing: {missing_em}")
 
+    def test_ismp_trailing_zero_and_multiword_lasa_verifiers(self) -> None:
+        # ISMP Pass 5 strips trailing .0 ("5.0 mg" -> "5 milligrams") and repairs ".5 mg" -> "0.5 mg"
+        ok_5, _ = check_critical_tokens("Take 5 milligrams", ["5.0 mg"], kg=self.kg)
+        self.assertTrue(ok_5)
+        ok_50, _ = check_critical_tokens("Take 50 milligrams", ["5.0 mg"], kg=self.kg)
+        self.assertFalse(ok_50)
+        ok_naked, _ = check_critical_tokens("Take zero point five milligrams", [".5 mg"], kg=self.kg)
+        self.assertTrue(ok_naked)
+        ok_250, _ = check_critical_tokens("Take two point five milligrams", ["2.50 mg"], kg=self.kg)
+        self.assertTrue(ok_250)
+
+        # Multi-word LASA drugs must enforce Verifier 5 hard-reject before Verifier 6
+        ok_ins, missing_ins = check_critical_tokens(
+            "Refilled insulin glargine 10 units", ["insulin lispro"], kg=self.kg
+        )
+        self.assertFalse(ok_ins)
+        self.assertIn("insulin lispro", missing_ins)
+
+        ok_morph, missing_morph = check_critical_tokens(
+            "Refilled morphine sulfate 10 milligrams", ["hydromorphone"], kg=self.kg
+        )
+        self.assertFalse(ok_morph)
+        self.assertIn("hydromorphone", missing_morph)
+
+        ok_ins_exact, _ = check_critical_tokens(
+            "Refilled insulin lispro 10 units", ["insulin lispro"], kg=self.kg
+        )
+        self.assertTrue(ok_ins_exact)
+
+        # Non-LASA multi-word phrases still pass via Verifier 6
+        ok_nkda, _ = check_critical_tokens(
+            "Patient has no known drug allergies", ["no known drug allergies"], kg=self.kg
+        )
+        self.assertTrue(ok_nkda)
+
 
 class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
     @classmethod

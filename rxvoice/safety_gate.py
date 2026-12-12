@@ -933,21 +933,30 @@ def _process_caller_request_core(
 
     # 3f. Unmatched Drug LASA Check (O(1) KG edges + OOV dynamic POCA fallback)
     if not matched_rx and best_drug:
+        best_canon = kg.canonicalize(best_drug) or best_drug.lower().strip()
         for twin in kg.get_lasa_neighbors(best_drug):
+            twin_canon = kg.canonicalize(twin.other) or twin.other
+            if twin_canon == best_canon:
+                continue
             twin_rx = next(
-                (rx for rx in ctx.prescriptions if rx["drug_name"].lower() == twin.other),
+                (
+                    rx
+                    for rx in ctx.prescriptions
+                    if (kg.canonicalize(rx["drug_name"]) or rx["drug_name"].lower()) == twin_canon
+                ),
                 None,
             )
             if twin_rx:
+                matched_name = twin_rx["drug_name"]
                 dec = SafetyDecision(
                     action="lasa_disambiguate",
                     drug_name=best_drug,
                     rx_id=twin_rx["rx_id"],
                     response_text=(
-                        f"I heard {best_drug}, which sounds similar to {twin.other} {twin_rx['strength']} "
+                        f"I heard {best_drug}, which sounds similar to {matched_name} {twin_rx['strength']} "
                         "on your profile. Please confirm which medication you need before I process anything."
                     ),
-                    critical_tokens=[best_drug, twin.other, twin_rx["strength"]],
+                    critical_tokens=[best_drug, matched_name, twin_rx["strength"]],
                 )
                 return req, _finalize_session_decision(
                     session, prev_pending_action, frame, dec, best_drug=best_drug

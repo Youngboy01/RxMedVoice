@@ -1267,6 +1267,7 @@ PHARM_CLASSES: Dict[str, dict] = {
     "epc:tetracycline": {"label": "Tetracycline-class Drug [EPC]", "source": "DAILYMED"},
     "epc:nitroimidazole": {"label": "Nitroimidazole Antimicrobial [EPC]", "source": "DAILYMED"},
     "epc:sulfonamide_antibacterial": {"label": "Sulfonamide Antibacterial [EPC]", "source": "DAILYMED"},
+    "epc:dhfr_inhibitor": {"label": "Dihydrofolate Reductase Inhibitor [EPC]", "source": "DAILYMED"},
     "epc:ssri": {"label": "Selective Serotonin Reuptake Inhibitor [EPC]", "source": "DAILYMED"},
     "epc:snri": {"label": "Serotonin and Norepinephrine Reuptake Inhibitor [EPC]", "source": "DAILYMED"},
     "epc:tca": {"label": "Tricyclic Antidepressant [EPC]", "source": "DAILYMED"},
@@ -1314,9 +1315,9 @@ DRUG_CLASSES: Dict[str, List[str]] = {
     "amoxicillin": ["epc:penicillin"],
     "clavulanate": ["epc:beta_lactamase_inhibitor"],
     "hydrochlorothiazide": ["epc:thiazide_diuretic"],
-    "trimethoprim": ["epc:sulfonamide_antibacterial"],
+    "trimethoprim": ["epc:dhfr_inhibitor"],
     "sulfamethoxazole": ["epc:sulfonamide_antibacterial"],
-    "sulfamethoxazole-trimethoprim": ["epc:sulfonamide_antibacterial"],
+    "sulfamethoxazole-trimethoprim": ["epc:sulfonamide_antibacterial", "epc:dhfr_inhibitor"],
     "acetaminophen-hydrocodone": ["epc:acetaminophen", "epc:opioid_agonist"],
     "amlodipine": ["epc:calcium_channel_blocker"],
     "losartan": ["epc:arb"],
@@ -1627,6 +1628,8 @@ class ONCAndCuratedDDIAdapter(DDIAdapter):
         ("allopurinol", "amoxicillin", "moderate", "Taking allopurinol with amoxicillin or ampicillin increases the chance of developing a skin rash."),
         ("levothyroxine", "epc:ppi", "moderate", "Proton pump inhibitors may reduce levothyroxine absorption; monitor thyroid levels with your doctor."),
         ("epc:nsaid", "epc:nsaid", "major", "Avoid taking two NSAIDs together due to duplicate therapy and high risk of stomach bleeding and kidney injury."),
+        ("epc:salicylate", "epc:nsaid", "major", "Combining aspirin with NSAIDs like ibuprofen or naproxen increases stomach bleeding risk and can blunt aspirin's heart-protective effect."),
+        ("epc:antiplatelet", "epc:nsaid", "major", "Combining antiplatelets like clopidogrel with NSAIDs increases the risk of serious stomach and systemic bleeding."),
     ]
 
     def load_edges(self, known_drugs: Set[str], known_classes: Set[str]) -> List[dict]:
@@ -1791,7 +1794,7 @@ LAYMAN_TERMS: Dict[str, dict] = {
     },
     "antibiotic": {
         "require_context_guard": False,
-        "classes": ["epc:penicillin", "epc:cephalosporin", "epc:macrolide", "epc:fluoroquinolone", "epc:tetracycline", "epc:nitroimidazole", "epc:sulfonamide_antibacterial", "epc:nitrofuran"],
+        "classes": ["epc:penicillin", "epc:cephalosporin", "epc:macrolide", "epc:fluoroquinolone", "epc:tetracycline", "epc:nitroimidazole", "epc:sulfonamide_antibacterial", "epc:dhfr_inhibitor", "epc:nitrofuran"],
     },
     "blood pressure": {
         "require_context_guard": False,

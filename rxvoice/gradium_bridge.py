@@ -137,7 +137,7 @@ _DATE_ISO_RE = re.compile(r"^(\d{4})-(\d{1,2})-(\d{1,2})$")
 _DATE_MDY_RE = re.compile(r"^(\d{1,2})/(\d{1,2})/(\d{4})$")
 _RX_ID_RE = re.compile(r"^([a-z]{2,5})-(\d{3,10})$")
 _DOSE_ITEM_RE = re.compile(
-    r"(\d+(?:\.\d+)?)(?:\s*(mg|mcg|ug|g|ml|cc|l|iu|meq|units?|u|percent)\b|\s*(%))?",
+    r"(?:\b(\d+(?:\.\d+)?)|\B(\.\d+))(?:\s*(mg|mcg|ug|g|ml|cc|l|iu|meq|units?|u|percent)\b|\s*(%))?",
     re.IGNORECASE,
 )
 
@@ -234,6 +234,25 @@ def _verify_rx_id_token(prefix: str, digits: str, low: str, compact: str, compac
     return prefix_ok
 
 
+def _canonicalize_ismp_number(num_str: str) -> str:
+    """Mirror ClinicalNormalizer Pass 5 ISMP cleanup: '.5' -> '0.5', '5.0' -> '5', '2.50' -> '2.5'."""
+    s = num_str.strip()
+    if s.startswith("."):
+        s = "0" + s
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s
+
+
+def _phrase_present(phrase: str, low: str, words_set: set) -> bool:
+    """Exact word-boundary presence check supporting single-word, hyphenated, and multi-word terms."""
+    if not phrase:
+        return False
+    if " " not in phrase and "-" not in phrase:
+        return phrase in words_set
+    return bool(re.search(rf"\b{re.escape(phrase)}\b", low))
+
+
 def _verify_dose_or_numeric_token(
     t: str,
     decimal_norm: str,
@@ -245,8 +264,11 @@ def _verify_dose_or_numeric_token(
     if not matches:
         return False
     for m in matches:
-        num_str = m.group(1)
-        unit_str = (m.group(2) or m.group(3) or "").lower().strip()
+        raw_num = m.group(1) or m.group(2)
+        if not raw_num:
+            return False
+        num_str = _canonicalize_ismp_number(raw_num)
+        unit_str = (m.group(3) or m.group(4) or "").lower().strip()
         if unit_str:
             unit_re = _UNIT_FAMILY_REGEX.get(unit_str)
             if not unit_re:
@@ -349,24 +371,8 @@ def check_critical_tokens(
                 missing.append(tok)
             continue
 
-        # Verifier 6: Multi-Word Non-Numeric Verifier (space-separated phrases)
-        space_parts = re.findall(r"[a-z]+", t)
-        if " " in t and len(space_parts) >= 2:
-            if t in low or t in compact:
-                continue
-            sig_words = [w for w in space_parts if len(w) >= 2] or space_parts
-            if all(
-                any(
-                    w == sw or difflib.SequenceMatcher(None, w, sw).ratio() >= 0.80
-                    for w in words
-                )
-                for sw in sig_words
-            ):
-                continue
-            missing.append(tok)
-            continue
-
-        # Verifier 5: LASA-Aware Drug Verifier (single-word or hyphenated drug token)
+        # Verifier 5: LASA-Aware Drug Verifier (runs BEFORE Verifier 6 so multi-word LASA drugs
+        # like "morphine sulfate" or "insulin lispro" always enforce LASA hard-reject)
         lasa_twins = (
             {e.other.lower() for e in kg.get_lasa_neighbors(t) if e.other}
             if kg is not None
@@ -377,11 +383,9 @@ def check_critical_tokens(
         full_phonetic_clean = re.sub(r"[^a-z]", "", full_phonetic.lower()) if full_phonetic else ""
 
         if lasa_twins:
-            target_exact = (t in words_set) or (full_clean in words_set) or (
-                "-" in t and bool(re.search(rf"\b{re.escape(t)}\b", low))
-            )
-            # Hard Reject: if any LASA twin appears as an exact word while target does NOT -> FAIL
-            if not target_exact and any(twin in words_set for twin in lasa_twins):
+            target_exact = _phrase_present(t, low, words_set) or (full_clean in words_set)
+            # Hard Reject: if any LASA twin (single-word or multi-word) appears while target does NOT -> FAIL
+            if not target_exact and any(_phrase_present(twin, low, words_set) for twin in lasa_twins):
                 missing.append(tok)
                 continue
             if target_exact:
@@ -405,6 +409,23 @@ def check_critical_tokens(
                         margin_ok = True
                         break
             if margin_ok:
+                continue
+            missing.append(tok)
+            continue
+
+        # Verifier 6: Multi-Word Non-Numeric Verifier (space-separated non-LASA phrases)
+        space_parts = re.findall(r"[a-z]+", t)
+        if " " in t and len(space_parts) >= 2:
+            if t in low or t in compact:
+                continue
+            sig_words = [w for w in space_parts if len(w) >= 2] or space_parts
+            if all(
+                any(
+                    w == sw or difflib.SequenceMatcher(None, w, sw).ratio() >= 0.80
+                    for w in words
+                )
+                for sw in sig_words
+            ):
                 continue
             missing.append(tok)
             continue

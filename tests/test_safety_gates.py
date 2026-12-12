@@ -622,6 +622,53 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("oxycodone", missing)
 
+    def test_brand_generic_lasa_symmetry_and_kg_ddi_pharmacology(self) -> None:
+        from rxvoice.gradium_bridge import check_critical_tokens
+
+        kg = self.store.kg
+
+        # 1. Unified brand + generic LASA neighbors without self-equivalents
+        celebrex_n = {e.other for e in kg.get_lasa_neighbors("celebrex")}
+        celecoxib_n = {e.other for e in kg.get_lasa_neighbors("celecoxib")}
+        self.assertIn("celexa", celebrex_n)
+        self.assertIn("citalopram", celebrex_n)
+        self.assertNotIn("celecoxib", celebrex_n)
+        self.assertIn("citalopram", celecoxib_n)
+        self.assertIn("celexa", celecoxib_n)
+        self.assertNotIn("celebrex", celecoxib_n)
+        self.assertEqual(kg.get_lasa_neighbors("apixaban"), [])
+
+        # Gate 3f: OOV brand LASA twin ("paxil" <-> "plavix" -> "clopidogrel") triggers lasa_disambiguate
+        self._exec_sql(
+            self.store,
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
+            "VALUES ('RX-8802', 'P-101', 'clopidogrel', '75 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30)",
+        )
+        _, dec_paxil = process_caller_request("Refill my paxil", "P-101", self.store)
+        self.assertEqual(dec_paxil.action, "lasa_disambiguate")
+        self.assertIn("clopidogrel", dec_paxil.response_text.lower())
+
+        # Layer 4 hard-rejects brand twin ("celexa") when verifying generic ("celecoxib")
+        ok, missing = check_critical_tokens("Refilled celexa 200 milligrams", ["celecoxib"], kg=kg)
+        self.assertFalse(ok)
+        self.assertIn("celecoxib", missing)
+
+        # 2. trimethoprim is a DHFR inhibitor (not sulfonamide), while Bactrim retains sulfa class/allergy
+        self.assertEqual(kg.drug_to_classes.get("trimethoprim"), {"epc:dhfr_inhibitor"})
+        self.assertIsNone(kg.check_allergy_conflict("Sulfa", "trimethoprim"))
+        self.assertIsNotNone(kg.check_allergy_conflict("Sulfa", "sulfamethoxazole-trimethoprim"))
+        self.assertEqual(kg.resolve_layman_drugs("Refill my antibiotic", ["trimethoprim"]), "trimethoprim")
+
+        # 3. aspirin + NSAID and clopidogrel + NSAID major DDIs active; DAPT & acetaminophen remain clean
+        asp_ibu = kg.check_interaction("aspirin", "ibuprofen")
+        self.assertIsNotNone(asp_ibu)
+        self.assertEqual(asp_ibu.severity, "major")
+        clop_ibu = kg.check_interaction("clopidogrel", "ibuprofen")
+        self.assertIsNotNone(clop_ibu)
+        self.assertEqual(clop_ibu.severity, "major")
+        self.assertIsNone(kg.check_interaction("aspirin", "acetaminophen"))
+        self.assertIsNone(kg.check_interaction("aspirin", "clopidogrel"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

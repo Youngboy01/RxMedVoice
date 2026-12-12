@@ -582,17 +582,37 @@ class PharmacyKG:
         return False
 
     def get_lasa_neighbors(self, drug: str) -> List[LASAEdge]:
-        """O(1) lookup of all known ISMP/POCA LASA neighbors for a drug or brand."""
+        """O(1) lookup of all known ISMP/POCA LASA neighbors across both brand and canonical generic."""
         if not drug:
             return []
         low = drug.lower().strip()
-        edges = self.lasa_index.get(low)
-        if edges:
-            return list(edges)
         canon = self.canonicalize(low)
+
+        keys: List[str] = [low]
         if canon and canon != low:
-            return list(self.lasa_index.get(canon, ()))
-        return []
+            keys.append(canon)
+        if canon:
+            for brand in self.drug_to_brands.get(canon, ()):
+                if brand not in keys:
+                    keys.append(brand)
+
+        # Direct surface-level neighbors are always kept (e.g., IR oxycodone <-> ER oxycontin).
+        # Merged brand/generic neighbors exclude self-equivalents (e.g., celecoxib never lists celebrex).
+        direct_others = {e.other for e in self.lasa_index.get(low, ())}
+        merged: Dict[str, LASAEdge] = {}
+        for key in keys:
+            for edge in self.lasa_index.get(key, ()):
+                other = edge.other
+                if other == low:
+                    continue
+                if other not in direct_others and canon:
+                    other_canon = self.canonicalize(other) or other
+                    if other == canon or other_canon == canon:
+                        continue
+                existing = merged.get(other)
+                if existing is None or (existing.source != "ISMP" and edge.source == "ISMP"):
+                    merged[other] = edge
+        return list(merged.values())
 
     def resolve_layman_drugs(self, text: str, patient_rx_drugs: List[str]) -> Optional[str]:
         """Resolve a patient layman phrase (e.g. 'blood thinner') to a unique patient Rx drug."""
