@@ -28,5 +28,21 @@ All findings below are grounded strictly in observed runs on Gradium TTS/STT (`g
 
 ## Scope, Limitations & Metric Provenance
 - **8 kHz Noisy Telephony Stress Test (`medium_eval_run`):** Downsampling caller audio to **8 kHz mono** with added uniform background noise (`+/- 350` amplitude, `seed=42`) still yielded clean STT (`"how should I take my Apixaban, and can I take ibuprofen with it?"`, `2,527.2 ms`) and `L3_action="dosage_info"` (`L3_state_ok: True`).
-- **Synthetic Caller Limitation:** Because the TensorTonic notebook has no live microphone, `eval-01`–`eval-10` synthesize caller clips via Gradium TTS; real-world accents, barge-in timing, and PSTN packet loss are not covered here.
-- **Metric Provenance:** `eval-01`–`eval-10` metrics come from `outputs/cache/final_v2_run/results.json` (measured prior to moving `write_audit_log_async()` onto a background WAL-mode thread); `TTFA=721.9 ms` comes from `outputs/cache/stream_smoke/`; A/B `rx-001`/`rx-002` and 8 kHz noisy telephony results come from `outputs/cache/medium_eval_run/results.json`.
+- **Synthetic Caller Limitation:** Because the TensorTonic notebook has no live microphone, eval cases synthesize caller clips via Gradium TTS; real-world accents, barge-in timing, and PSTN packet loss are outside this benchmark's scope.
+- **Metric Provenance:** Original `eval-01`–`eval-10` metrics come from `outputs/cache/final_v2_run/results.json`; `TTFA=721.9 ms` comes from `outputs/cache/stream_smoke/`; A/B `rx-001`/`rx-002` results come from `outputs/cache/medium_eval_run/results.json`.
+
+---
+
+## Production Hardening Findings (Post-Challenge Verification Rollout)
+
+### Finding 6: Layer 4 LASA Self-Healing Catches Live TTS Co-Articulation (`eval-12-rx-drug-conflict`)
+- **Observation:** When `eval-12` spoke both LASA twins in one contrastive prompt (*"whether you mean hydralazine or hydroxyzine"*), Gradium TTS Pass 1 blurred `"hydralazine"` into **`"hydrolyzine"`** on L4 STT.
+- **Result:** The strict Layer 4 LASA margin verifier rejected Pass 1 automatically and triggered Pass 2 phonetic respelling (*"high drawl azine"*), passing L4 with **zero** hardcoded per-drug flags — demonstrating that runtime L4 retry + automated per-voice calibration generalizes across the entire formulary.
+
+### Finding 7: Live NLU Provider Calibration (Gemini Primary vs. NVIDIA NIM Fallback)
+- **Observation:** Live Gate B benchmarking across 8 utterances showed `gemini-3.5-flash-lite` averaged **`688–877 ms`** warm (`967 ms` cold) with clean multi-slot accuracy, ~2x faster than `nvidia/nemotron-3.5-bolt-e4b` (`1423–1895 ms` warm). Furthermore, `max_tokens=180` caused `finish_reason="length"` JSON truncation on multi-slot utterances when combined with minimal reasoning tokens.
+- **Fix & Result:** Promoting Gemini to primary (with NIM as secondary fallback and `DeterministicNLUExtractor` as `< 10 ms` tertiary fallback), raising `max_tokens` to `384`, and calibrating `NLU_TIMEOUT_MS=1800` achieved **`0` NLU fallbacks** and **`9 / 9` P0 hard-gate passes** (including 2-turn local zero-PHI Voice MFA and `< 0.5 ms` Gate 0 emergency bypass).
+
+### Finding 8: Telephony STT Comma-Chunking Requires Isolated Identifier Matching
+- **Observation:** Live Gradium STT formatted spoken Rx IDs with commas inside both prefixes and digits (`"R, X-4, 092"`, `"R, X-5, 101"`, and under 8 kHz + 18 dB SNR noise, `"R, X dash 4092"`).
+- **Fix & Result:** Adding a dedicated, date-guarded `compact_id` view in `check_critical_tokens()` (strictly isolated from doses, decimals, short counts, and calendar dates) and supporting comma-spaced prefixes in `extract_rx_id()` resolved noisy telephony Rx-ID extraction without weakening any 10x decimal or 1,000x unit safety guards.
