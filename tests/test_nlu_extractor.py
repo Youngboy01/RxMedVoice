@@ -318,9 +318,10 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
 
         args, kwargs = mock_post.call_args
         self.assertIn("integrate.api.nvidia.com/v1/chat/completions", args[0])
-        self.assertEqual(kwargs["timeout"], (0.4, 1.1))
+        self.assertEqual(kwargs["timeout"], (0.4, 1.8))
         payload = kwargs["json"]
         self.assertEqual(payload["model"], DEFAULT_NVIDIA_MODEL)
+        self.assertEqual(payload["max_tokens"], 384)
         self.assertIs(payload["stream"], False)
         self.assertEqual(payload["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(payload["response_format"]["type"], "json_schema")
@@ -358,8 +359,9 @@ class TestNeuralCascadeAndLogging(unittest.TestCase):
         gm_args, gm_kwargs = mock_post.call_args_list[1]
         self.assertIn("generativelanguage.googleapis.com/v1beta/openai/chat/completions", gm_args[0])
         self.assertEqual(gm_kwargs["json"]["model"], DEFAULT_GEMINI_MODEL)
+        self.assertEqual(gm_kwargs["json"]["max_tokens"], 384)
         self.assertEqual(gm_kwargs["json"]["reasoning_effort"], "minimal")
-        self.assertEqual(gm_kwargs["timeout"], (0.4, 1.1))
+        self.assertEqual(gm_kwargs["timeout"], (0.4, 1.8))
 
         # Turn 2: NIM circuit is OPEN -> NIM skipped (0 HTTP calls to NIM), Gemini still tried
         frame2 = hybrid.extract("Refill my apixaban 2.5 mg RX-4092")

@@ -25,7 +25,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import requests
 
-from .knowledge_graph import PharmacyKG, poca_similarity
+from .knowledge_graph import PharmacyKG, _phonetic_key, poca_similarity
 
 _NLU_LOGGER = logging.getLogger("rxvoice.nlu")
 
@@ -68,7 +68,7 @@ DEFAULT_NVIDIA_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 DEFAULT_CONNECT_TIMEOUT_SEC = 0.4
-DEFAULT_READ_TIMEOUT_MS = 1100
+DEFAULT_READ_TIMEOUT_MS = 1800
 DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 3
 DEFAULT_CIRCUIT_COOLDOWN_SEC = 30.0
 
@@ -676,6 +676,8 @@ def resolve_drugs(
 
     if brand_to_generic:
         for brand, generic in sorted(brand_to_generic.items(), key=lambda kv: len(kv[0]), reverse=True):
+            if brand not in remaining_text:
+                continue
             m = re.search(rf"\b{re.escape(brand)}\b", remaining_text)
             if m:
                 if generic not in seen_exact:
@@ -690,6 +692,8 @@ def resolve_drugs(
 
     for d in sorted(known_drugs, key=len, reverse=True):
         if brand_to_generic and d in brand_to_generic:
+            continue
+        if d not in remaining_text:
             continue
         m = re.search(rf"\b{re.escape(d)}\b", remaining_text)
         if m:
@@ -732,19 +736,50 @@ def resolve_drugs(
                 if _should_concat_ngram(pieces):
                     candidates.append("".join(pieces))
 
-        for drug in remaining_drugs:
-            best_score = 0.0
-            for token in candidates:
-                if len(token) < 5:
-                    continue
-                score = max(
-                    difflib.SequenceMatcher(None, token, drug).ratio(),
-                    poca_similarity(token, drug),
-                )
-                if score > best_score:
-                    best_score = score
-            if best_score >= 0.78:
-                fuzzy_hits.append(drug)
+        valid_candidates = []
+        seen_cand = set()
+        for token in candidates:
+            if len(token) < 5 or token in seen_cand or token in _COMMON_ENGLISH_WORDS:
+                continue
+            seen_cand.add(token)
+            tpk = _phonetic_key(token)
+            t_bigrams = {token[i : i + 2] for i in range(len(token) - 1)}
+            tpk_bigrams = {tpk[i : i + 2] for i in range(len(tpk) - 1)} if len(tpk) >= 2 else set()
+            valid_candidates.append(
+                (token, len(token), t_bigrams, tpk, len(tpk), tpk_bigrams)
+            )
+
+        if valid_candidates:
+            for drug in remaining_drugs:
+                d_len = len(drug)
+                d_bigrams = {drug[i : i + 2] for i in range(d_len - 1)}
+                dpk = _phonetic_key(drug)
+                dpk_len = len(dpk)
+                dpk_bigrams = {dpk[i : i + 2] for i in range(dpk_len - 1)} if dpk_len >= 2 else set()
+                best_score = 0.0
+                for token, t_len, t_bigrams, tpk, tpk_len, tpk_bigrams in valid_candidates:
+                    # Fast length-ratio + bigram-overlap pre-filter (rejects >99% of non-matches)
+                    if min(t_len, d_len) * 2 < max(t_len, d_len):
+                        continue
+                    raw_bg_overlap = len(t_bigrams & d_bigrams)
+                    raw_bg_dice = (2.0 * raw_bg_overlap) / (len(t_bigrams) + len(d_bigrams))
+                    if raw_bg_dice < 0.35:
+                        denom_pk = len(tpk_bigrams) + len(dpk_bigrams)
+                        pk_bg_dice = (
+                            (2.0 * len(tpk_bigrams & dpk_bigrams)) / denom_pk
+                            if denom_pk
+                            else 0.0
+                        )
+                        if pk_bg_dice < 0.40:
+                            continue
+                    score = max(
+                        difflib.SequenceMatcher(None, token, drug).ratio(),
+                        poca_similarity(token, drug),
+                    )
+                    if score > best_score:
+                        best_score = score
+                if best_score >= 0.78:
+                    fuzzy_hits.append(drug)
 
     combined = exact_hits + fuzzy_hits
     if not combined:
@@ -1240,7 +1275,7 @@ class NeuralNLUExtractor:
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": 0.0,
-                "max_tokens": 180,
+                "max_tokens": 384,
                 "stream": False,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "response_format": {
@@ -1277,7 +1312,7 @@ class NeuralNLUExtractor:
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": 0.0,
-                "max_tokens": 180,
+                "max_tokens": 384,
                 "reasoning_effort": "minimal",
                 "response_format": {
                     "type": "json_schema",

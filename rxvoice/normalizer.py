@@ -125,6 +125,13 @@ _SIG_CASE_INSENSITIVE: Tuple[Tuple[str, str], ...] = (
     (r"\bph\.\s*", "phone "),
 )
 
+_SIG_CASE_SENSITIVE_COMPILED: Tuple[Tuple[re.Pattern, str], ...] = tuple(
+    (re.compile(pat), repl) for pat, repl in _SIG_CASE_SENSITIVE
+)
+_SIG_CASE_INSENSITIVE_COMPILED: Tuple[Tuple[re.Pattern, str], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), repl) for pat, repl in _SIG_CASE_INSENSITIVE
+)
+
 _ER_GUARD_RE = re.compile(r"\b(?:the|to|at|visit(?:ing)?)\s+$", re.IGNORECASE)
 _IV_GUARD_RE = re.compile(r"\b(?:stage|grade|type|class|schedule|phase)\s+$", re.IGNORECASE)
 _OD_OPHTHALMIC_RE = re.compile(
@@ -135,6 +142,52 @@ _STREET_PRECEDING_RE = re.compile(
     r"State|Church|Maple|Cedar|Pine|Center|High|Water|North|South|East|West)\s+)$",
     re.IGNORECASE,
 )
+
+# Pre-compiled Pass 1-9 static patterns (eliminates cold first-turn regex compile latency)
+_MD_BULLET_RE = re.compile(r"^\s*[-*]\s+", re.MULTILINE)
+_PHONE_11_RE = re.compile(r"\b1-(\d{3})-(\d{3})-(\d{4})\b")
+_PHONE_10_RE = re.compile(r"(?:\((\d{3})\)\s*|\b(\d{3})-)(\d{3})-(\d{4})\b")
+_EMERGENCY_CODE_RE = re.compile(
+    r"\b(911|988)\b(?!\s*(?:mg|mcg|g|ml|tablets?|pills?|refills?))", re.IGNORECASE
+)
+_DATE_MDY_RE = re.compile(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b")
+_DATE_YMD_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
+_TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
+_DEA_NUM_RE = re.compile(r"\bDEA\s*#\s*([A-Za-z0-9-]+)")
+_RX_ID_RE = re.compile(r"\b([A-Za-z]{2,5})-(\d{3,10})\b")
+_TRAILING_ZERO_RE = re.compile(
+    r"\b(\d+)\.0+(?=\s*(?:(?:mg|mcg|ug|g|mL|ml|L|mEq|IU|U|cc|units?|tablets?|capsules?)\b|%))"
+)
+_NAKED_DECIMAL_RE = re.compile(r"(?<!\d)\.(\d+)")
+_EXPLICIT_RATIO_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*(\d+(?:\.\d+)?)\s*({_RATIO_DENOM_PATTERN})\b"
+)
+_IMPLICIT_RATIO_RE = re.compile(
+    rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*({_PER_DENOM_PATTERN})\b"
+)
+_PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
+_SINGLE_UNIT_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\b")
+_DECIMAL_RE = re.compile(r"\b(\d+)\.(\d+)\b")
+_FRAC_1_2_RE = re.compile(r"\b1/2\b")
+_FRAC_1_4_RE = re.compile(r"\b1/4\b")
+_FRAC_3_4_RE = re.compile(r"\b3/4\b")
+_FRAC_1_3_RE = re.compile(r"\b1/3\b")
+_FRAC_2_3_RE = re.compile(r"\b2/3\b")
+_RANGE_RE = re.compile(
+    r"\b(\d+)-(\d+)\s+(tablets?|capsules?|pills?|drops?|puffs?|minutes?|hours?|days?|weeks?|months?|milligrams?|micrograms?|milliliters?)\b",
+    re.IGNORECASE,
+)
+_DURATION_X_RE = re.compile(
+    r"\bx\s*(\d+\s+(?:days?|weeks?|months?|hours?|doses?))\b", re.IGNORECASE
+)
+_Q_HOUR_RANGE_RE = re.compile(r"\bq(\d+)-(\d+)h\b", re.IGNORECASE)
+_Q_HOUR_SINGLE_RE = re.compile(r"\bq(\d+)h\b", re.IGNORECASE)
+_RELEASE_RE = re.compile(r"\b(?:ER|XR|SR)\b")
+_IV_RE = re.compile(r"\bIV\b")
+_OD_RE = re.compile(r"\bOD\b")
+_ST_RE = re.compile(r"\bSt\.")
+_ALNUM_WORD_RE = re.compile(r"[A-Za-z0-9]+")
+_WHITESPACE_RE = re.compile(r"\s+")
 
 
 def _unit_form(val_str: str, unit: str, table: Dict[str, Tuple[str, str]] = UNIT_FORMS) -> str:
@@ -244,7 +297,7 @@ def _expand_context_guarded_sigs(text: str) -> str:
             return m.group(0)
         return "sustained release" if m.group(0) == "SR" else "extended release"
 
-    text = re.sub(r"\b(?:ER|XR|SR)\b", _repl_release, text)
+    text = _RELEASE_RE.sub(_repl_release, text)
 
     # IV: expand ONLY when NOT preceded by stage/grade/type/class/schedule/phase
     def _repl_iv(m: re.Match) -> str:
@@ -253,17 +306,17 @@ def _expand_context_guarded_sigs(text: str) -> str:
             return m.group(0)
         return "intravenous"
 
-    text = re.sub(r"\bIV\b", _repl_iv, text)
+    text = _IV_RE.sub(_repl_iv, text)
 
     # OD: expand to "right eye" ONLY when preceded within 6 words by ophthalmic cues
     def _repl_od(m: re.Match) -> str:
-        before_words = re.findall(r"[A-Za-z0-9]+", text[: m.start()])
+        before_words = _ALNUM_WORD_RE.findall(text[: m.start()])
         window = " ".join(before_words[-6:])
         if _OD_OPHTHALMIC_RE.search(window):
             return "right eye"
         return m.group(0)
 
-    text = re.sub(r"\bOD\b", _repl_od, text)
+    text = _OD_RE.sub(_repl_od, text)
 
     # St.: expand to "Street" ONLY when preceded by a digit or street name (never "St. John's Wort")
     def _repl_st(m: re.Match) -> str:
@@ -272,7 +325,7 @@ def _expand_context_guarded_sigs(text: str) -> str:
             return "Street"
         return m.group(0)
 
-    text = re.sub(r"\bSt\.", _repl_st, text)
+    text = _ST_RE.sub(_repl_st, text)
     return text
 
 
@@ -294,6 +347,10 @@ class ClinicalNormalizer:
             self._load_prefer_phonetic(loaded_kg)
         else:
             self.phonetic_lexicon = {}
+        self._phonetic_patterns: List[Tuple[str, re.Pattern, str]] = [
+            (drug.lower(), re.compile(rf"\b{re.escape(drug)}\b", re.IGNORECASE), respelling)
+            for drug, respelling in self.phonetic_lexicon.items()
+        ]
 
     def _load_prefer_phonetic(self, kg: PharmacyKG) -> None:
         self.prefer_phonetic_drugs = {
@@ -311,7 +368,7 @@ class ClinicalNormalizer:
         out = text.strip()
 
         # Pass 1 — Markdown & Unicode Symbol Sanitization
-        out = re.sub(r"^\s*[-*]\s+", "", out, flags=re.MULTILINE)
+        out = _MD_BULLET_RE.sub("", out)
         out = out.replace("**", "").replace("__", "").replace("`", "")
         out = out.replace("\u00b5g", "mcg").replace("\u03bcg", "mcg")
         out = out.replace("×", "x")
@@ -319,28 +376,21 @@ class ClinicalNormalizer:
         out = out.replace("≥", "at least ").replace("≤", "at most ")
 
         # Pass 2 — Emergency & Phone Numbers
-        out = re.sub(r"\b1-(\d{3})-(\d{3})-(\d{4})\b", _expand_phone_11, out)
-        out = re.sub(r"(?:\((\d{3})\)\s*|\b(\d{3})-)(\d{3})-(\d{4})\b", _expand_phone_10, out)
-        out = re.sub(
-            r"\b(911|988)\b(?!\s*(?:mg|mcg|g|ml|tablets?|pills?|refills?))",
-            lambda m: " ".join(m.group(1)),
-            out,
-            flags=re.IGNORECASE,
-        )
+        out = _PHONE_11_RE.sub(_expand_phone_11, out)
+        out = _PHONE_10_RE.sub(_expand_phone_10, out)
+        out = _EMERGENCY_CODE_RE.sub(lambda m: " ".join(m.group(1)), out)
 
         # Pass 3 — Dates & 24h Times
-        out = re.sub(r"\b(\d{1,2})/(\d{1,2})/(\d{4})\b", _expand_date_mdy, out)
-        out = re.sub(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b", _expand_date_ymd, out)
-        out = re.sub(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", _expand_time_24h, out)
+        out = _DATE_MDY_RE.sub(_expand_date_mdy, out)
+        out = _DATE_YMD_RE.sub(_expand_date_ymd, out)
+        out = _TIME_24H_RE.sub(_expand_time_24h, out)
 
         # Pass 4 — DEA & Alphanumeric Rx IDs (with Denylist)
-        out = re.sub(
-            r"\bDEA\s*#\s*([A-Za-z0-9-]+)",
+        out = _DEA_NUM_RE.sub(
             lambda m: f"D E A number {_spell_alphanumeric(m.group(1))}",
             out,
         )
-        out = re.sub(
-            r"\b([A-Za-z]{2,5})-(\d{3,10})\b",
+        out = _RX_ID_RE.sub(
             lambda m: (
                 m.group(0)
                 if m.group(1).lower() in _RX_DENYLIST
@@ -350,64 +400,41 @@ class ClinicalNormalizer:
         )
 
         # Pass 5 — ISMP Decimal Cleanup
-        out = re.sub(
-            r"\b(\d+)\.0+(?=\s*(?:(?:mg|mcg|ug|g|mL|ml|L|mEq|IU|U|cc|units?|tablets?|capsules?)\b|%))",
-            r"\1",
-            out,
-        )
-        out = re.sub(r"(?<!\d)\.(\d+)", r"0.\1", out)
+        out = _TRAILING_ZERO_RE.sub(r"\1", out)
+        out = _NAKED_DECIMAL_RE.sub(r"0.\1", out)
 
         # Pass 6 — Concentrations, Dual-Ingredient Ratios & Percentages
-        out = re.sub(
-            rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*(\d+(?:\.\d+)?)\s*({_RATIO_DENOM_PATTERN})\b",
-            _expand_explicit_ratio,
-            out,
-        )
-        out = re.sub(
-            rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*({_PER_DENOM_PATTERN})\b",
-            _expand_implicit_ratio,
-            out,
-        )
-        out = re.sub(r"(\d+(?:\.\d+)?)\s*%", r"\1 percent", out)
+        out = _EXPLICIT_RATIO_RE.sub(_expand_explicit_ratio, out)
+        out = _IMPLICIT_RATIO_RE.sub(_expand_implicit_ratio, out)
+        out = _PERCENT_RE.sub(r"\1 percent", out)
 
         # Pass 7 — Single Units (Singular/Plural + ISMP U/ug/cc)
-        out = re.sub(
-            rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\b",
+        out = _SINGLE_UNIT_RE.sub(
             lambda m: f"{m.group(1)} {_unit_form(m.group(1), m.group(2))}",
             out,
         )
 
         # Pass 8 — Spoken Decimals, Dose Fractions & Numeric Ranges
-        out = re.sub(r"\b(\d+)\.(\d+)\b", _expand_decimal, out)
-        out = re.sub(r"\b1/2\b", "one half", out)
-        out = re.sub(r"\b1/4\b", "one quarter", out)
-        out = re.sub(r"\b3/4\b", "three quarters", out)
-        out = re.sub(r"\b1/3\b", "one third", out)
-        out = re.sub(r"\b2/3\b", "two thirds", out)
-        out = re.sub(
-            r"\b(\d+)-(\d+)\s+(tablets?|capsules?|pills?|drops?|puffs?|minutes?|hours?|days?|weeks?|months?|milligrams?|micrograms?|milliliters?)\b",
-            r"\1 to \2 \3",
-            out,
-            flags=re.IGNORECASE,
-        )
+        out = _DECIMAL_RE.sub(_expand_decimal, out)
+        out = _FRAC_1_2_RE.sub("one half", out)
+        out = _FRAC_1_4_RE.sub("one quarter", out)
+        out = _FRAC_3_4_RE.sub("three quarters", out)
+        out = _FRAC_1_3_RE.sub("one third", out)
+        out = _FRAC_2_3_RE.sub("two thirds", out)
+        out = _RANGE_RE.sub(r"\1 to \2 \3", out)
 
         # Pass 9 — Word-Bounded Durations & Context-Guarded SIGs
-        out = re.sub(
-            r"\bx\s*(\d+\s+(?:days?|weeks?|months?|hours?|doses?))\b",
-            r"for \1",
-            out,
-            flags=re.IGNORECASE,
-        )
-        out = re.sub(r"\bq(\d+)-(\d+)h\b", r"every \1 to \2 hours", out, flags=re.IGNORECASE)
-        out = re.sub(r"\bq(\d+)h\b", r"every \1 hours", out, flags=re.IGNORECASE)
+        out = _DURATION_X_RE.sub(r"for \1", out)
+        out = _Q_HOUR_RANGE_RE.sub(r"every \1 to \2 hours", out)
+        out = _Q_HOUR_SINGLE_RE.sub(r"every \1 hours", out)
         out = _expand_context_guarded_sigs(out)
-        for pattern, replacement in _SIG_CASE_SENSITIVE:
-            out = re.sub(pattern, replacement, out)
-        for pattern, replacement in _SIG_CASE_INSENSITIVE:
-            out = re.sub(pattern, replacement, out, flags=re.IGNORECASE)
+        for pattern_re, replacement in _SIG_CASE_SENSITIVE_COMPILED:
+            out = pattern_re.sub(replacement, out)
+        for pattern_re, replacement in _SIG_CASE_INSENSITIVE_COMPILED:
+            out = pattern_re.sub(replacement, out)
 
         # Pass 10 — Targeted & Shift-Left Phonetic Respelling
-        if self.phonetic_lexicon:
+        if self._phonetic_patterns:
             if use_phonetics:
                 target_set = (
                     {t.lower().strip() for t in phonetic_targets if t and t.strip()}
@@ -421,11 +448,14 @@ class ClinicalNormalizer:
                 target_set = set()
 
             if target_set is None or target_set:
-                for drug, respelling in self.phonetic_lexicon.items():
-                    if target_set is not None and drug.lower() not in target_set:
+                out_low = out.lower()
+                for drug_low, pattern_re, respelling in self._phonetic_patterns:
+                    if target_set is not None and drug_low not in target_set:
                         continue
-                    out = re.sub(rf"\b{re.escape(drug)}\b", respelling, out, flags=re.IGNORECASE)
+                    if drug_low not in out_low:
+                        continue
+                    out = pattern_re.sub(respelling, out)
 
         # Clean extra whitespace
-        out = re.sub(r"\s+", " ", out).strip()
+        out = _WHITESPACE_RE.sub(" ", out).strip()
         return out

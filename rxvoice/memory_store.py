@@ -205,6 +205,7 @@ class PharmacyMemoryStore:
         try:
             cur = conn.cursor()
             cur.execute("PRAGMA busy_timeout = 5000;")
+            cur.execute("PRAGMA synchronous = NORMAL;")
             cur.execute("BEGIN IMMEDIATE;")
             in_tx = True
 
