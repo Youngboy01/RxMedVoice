@@ -39,6 +39,22 @@ _SYMPTOM_NEG_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Span-scoped negation trigger & scope-break patterns so negating symptom A
+# ("no chest pain, I am choking") never suppresses an unrelated active symptom B.
+_NEG_TRIGGER_RE = re.compile(
+    r"\b(?:(?:i'?m|i\s+am)\s+not\s+(?:having|experiencing)|"
+    r"(?:do\s+not|don'?t|didn'?t|did\s+not)\s+have|"
+    r"never\s+had|without|no|not)\b",
+    re.IGNORECASE,
+)
+
+_NEG_SCOPE_BREAK_RE = re.compile(
+    r"\b(?:i\s+am|i'?m|i\s+have|i'?ve|i\s+think|i\s+feel|i\s+took|i\s+swallowed|"
+    r"my|he\s+is|he'?s|she\s+is|she'?s|just|now|started|actually|instead)\b|"
+    r"\b(?:i|he|she)\s+$",
+    re.IGNORECASE,
+)
+
 # Voice-first response templates (<= 35 words each, no markdown).
 _RESP_911_GENERAL = (
     "This sounds like a medical emergency. Please hang up and call 911 immediately."
@@ -364,30 +380,55 @@ _ACUTE_ADR_HANDOFF_RULES: Tuple[_RuleSpec, ...] = (
 )
 
 
-def _is_guarded_clause(clause: str) -> bool:
-    """Return True if a clause should suppress Categories 1-6 and 8."""
-    if _SYMPTOM_NEG_RE.search(clause):
-        return True
-    if _EDUCATIONAL_FRAME_RE.search(clause) and not _FIRST_PERSON_ACTIVE_RE.search(clause):
-        return True
-    return False
+def _is_educational_clause(clause: str) -> bool:
+    """Return True if a clause is purely educational/preventive without active first-person symptoms."""
+    return bool(_EDUCATIONAL_FRAME_RE.search(clause) and not _FIRST_PERSON_ACTIVE_RE.search(clause))
+
+
+def _is_match_negated(clause: str, match_start: int) -> bool:
+    """Return True if a negation cue governs the specific matched symptom span at match_start."""
+    prefix = clause[:match_start]
+    if not prefix:
+        return False
+    neg_matches = list(_NEG_TRIGGER_RE.finditer(prefix))
+    if not neg_matches:
+        return False
+    between = prefix[neg_matches[-1].end() :]
+    if _NEG_SCOPE_BREAK_RE.search(between):
+        return False
+    words_between = re.findall(r"[a-z]+", between)
+    return len(words_between) <= 8
 
 
 def _match_rules_in_clauses(
-    clauses: List[str], rules: Tuple[_RuleSpec, ...]
+    clauses: List[str],
+    rules: Tuple[_RuleSpec, ...],
+    apply_negation_guard: bool = True,
 ) -> Optional[_RuleSpec]:
-    """Return the first matching rule in non-guarded clauses."""
+    """Return the first non-negated matching rule across clauses."""
     for rule in rules:
         for clause in clauses:
-            if rule.pattern.search(clause):
+            for m in rule.pattern.finditer(clause):
+                if apply_negation_guard and _is_match_negated(clause, m.start()):
+                    continue
                 return rule
     return None
 
 
 def _match_anaphylaxis_cooccurrence(clauses: List[str]) -> Optional[_RuleSpec]:
-    """Check hives/welts/allergic reaction co-occurring with systemic symptoms."""
+    """Check non-negated hives/welts/allergic reaction co-occurring with systemic symptoms."""
     for clause in clauses:
-        if _ANAPHYLAXIS_HIVES_BASE_RE.search(clause) and _ANAPHYLAXIS_COOCCUR_RE.search(clause):
+        has_hives = any(
+            not _is_match_negated(clause, m.start())
+            for m in _ANAPHYLAXIS_HIVES_BASE_RE.finditer(clause)
+        )
+        if not has_hives:
+            continue
+        has_cooccur = any(
+            not _is_match_negated(clause, m.start())
+            for m in _ANAPHYLAXIS_COOCCUR_RE.finditer(clause)
+        )
+        if has_cooccur:
             return _RuleSpec("anaphylaxis", "anaphylaxis_hives_systemic", _ANAPHYLAXIS_HIVES_BASE_RE)
     return None
 
@@ -406,7 +447,7 @@ def evaluate_emergency_gate(raw_transcript: str) -> Optional[EmergencyMatch]:
         return None
 
     raw_clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(normalized) if c.strip()]
-    unguarded_clauses = [c for c in raw_clauses if not _is_guarded_clause(c)]
+    unguarded_clauses = [c for c in raw_clauses if not _is_educational_clause(c)]
 
     # Priority 1: emergency_911 (Categories 1-6, guarded per clause)
     if unguarded_clauses:
@@ -476,7 +517,7 @@ def evaluate_emergency_gate(raw_transcript: str) -> Optional[EmergencyMatch]:
         )
 
     # Priority 4: pharmacist_handoff (Categories 9-10, never suppressed by guards)
-    handoff_match = _match_rules_in_clauses(raw_clauses, _HUMAN_HANDOFF_RULES)
+    handoff_match = _match_rules_in_clauses(raw_clauses, _HUMAN_HANDOFF_RULES, apply_negation_guard=False)
     if handoff_match is not None:
         return EmergencyMatch(
             action="pharmacist_handoff",
@@ -487,7 +528,7 @@ def evaluate_emergency_gate(raw_transcript: str) -> Optional[EmergencyMatch]:
             critical_tokens=[],
         )
 
-    acute_adr_match = _match_rules_in_clauses(raw_clauses, _ACUTE_ADR_HANDOFF_RULES)
+    acute_adr_match = _match_rules_in_clauses(raw_clauses, _ACUTE_ADR_HANDOFF_RULES, apply_negation_guard=False)
     if acute_adr_match is not None:
         return EmergencyMatch(
             action="pharmacist_handoff",

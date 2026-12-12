@@ -283,6 +283,13 @@ def _finalize_session_decision(
     elif frame is not None and frame.intent != "unknown":
         session.pending_intent = frame.intent
 
+    # Never persist an unchosen drug/rx_id across ambiguous entity prompts
+    # (prevents a bare "Yes, refill it" from silently refilling an unchosen drug).
+    if action in ("multi_refill_clarify", "lasa_disambiguate", "clarify_mismatch"):
+        session.pending_rx_id = None
+        session.pending_drug = None
+        return decision
+
     if decision.rx_id:
         session.pending_rx_id = decision.rx_id
     elif frame is not None and frame.rx_id:
@@ -734,12 +741,19 @@ def _process_caller_request_core(
                 intent = session.pending_intent
                 frame.intent = intent
 
-            # Inherit pending_drug / pending_rx_id ONLY when the caller did not name a new entity
+            # Inherit pending_drug / pending_rx_id ONLY when the caller did not name a new entity.
+            # On clarify_strength, require an explicit requested_strength before inheriting so a bare
+            # "Yes, refill it" can never bypass Gate 3e and refill a mismatched dose.
+            allow_entity_inherit = (
+                session.pending_action != "clarify_strength"
+                or frame.requested_strength is not None
+            )
             if not resolved_targets and not rx_id and not frame.layman_symptom_or_class:
-                if session.pending_drug:
-                    resolved_targets = [session.pending_drug]
-                if session.pending_rx_id:
-                    rx_id = session.pending_rx_id
+                if allow_entity_inherit:
+                    if session.pending_drug:
+                        resolved_targets = [session.pending_drug]
+                    if session.pending_rx_id:
+                        rx_id = session.pending_rx_id
             elif resolved_targets and not rx_id:
                 # New drug supplied (e.g. LASA or multi-refill answer): clear stale rx_id
                 session.pending_rx_id = None

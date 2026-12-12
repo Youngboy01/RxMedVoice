@@ -226,6 +226,30 @@ class TestEmergencyGate(unittest.TestCase):
         self.assertIsNotNone(self_harm_neg)
         self.assertEqual(self_harm_neg.action, "emergency_988")
 
+    def test_span_scoped_negation_stress_cases(self) -> None:
+        # Negating symptom A must NEVER suppress an unrelated active symptom B (with or without comma)
+        active_cases = [
+            ("I have no chest pain, I am choking and cannot breathe", "emergency_911", "airway"),
+            ("I have no chest pain and my throat is swelling", "emergency_911", "anaphylaxis"),
+            ("I am not bleeding, my throat is swelling shut", "emergency_911", "anaphylaxis"),
+            ("I've never had a seizure before, I think I'm having a stroke", "emergency_911", "stroke_neuro"),
+            ("I have hives, and I feel dizzy", "emergency_911", "anaphylaxis"),
+        ]
+        for text, expected_action, expected_cat in active_cases:
+            match = evaluate_emergency_gate(text)
+            self.assertIsNotNone(match, msg=text)
+            self.assertEqual(match.action, expected_action, msg=text)
+            self.assertEqual(match.category, expected_cat, msg=text)
+
+        # Negated lists and comma-joined educational frames must remain suppressed
+        suppressed_cases = [
+            "No chest pain, trouble breathing, or swelling",
+            "Does apixaban cause bleeding, or chest pain?",
+            "I am not having chest pain, I just want to check my apixaban",
+        ]
+        for text in suppressed_cases:
+            self.assertIsNone(evaluate_emergency_gate(text), msg=text)
+
     def test_response_templates_word_limit_and_no_markdown(self) -> None:
         prompts = [
             "I have chest pain",

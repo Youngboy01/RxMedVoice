@@ -1313,13 +1313,7 @@ def _is_layman_drug_match(drug: str, raw_low: str, kg: Optional[PharmacyKG]) -> 
     canon = kg.canonicalize(drug)
     if not canon:
         return False
-    drug_classes = kg.drug_to_classes.get(canon, set())
-    if not drug_classes:
-        return False
-    for phrase, (_, class_ids) in kg.layman_index.items():
-        if (drug_classes & class_ids) and re.search(rf"\b{re.escape(phrase)}\b", raw_low):
-            return True
-    return False
+    return kg.resolve_layman_drugs(raw_low, [canon]) is not None
 
 
 def _ground_drug_list(
@@ -1366,9 +1360,13 @@ def _digits_present_in_transcript(digits: str, raw_transcript: str) -> bool:
     if not digits:
         return False
     normalized = _normalize_spoken_rx_digits(raw_transcript)
-    collapsed_spaces = re.sub(r"(?<=\d)\s+(?=\d)", "", normalized)
-    collapsed_hyphens = re.sub(r"(?<=\d)[\s-]+(?=\d)", "", normalized)
-    return digits in collapsed_spaces or digits in collapsed_hyphens
+    # Strip dosage expressions (e.g. "500 mg") before checking Rx-ID digit grounding
+    prepped = re.sub(r"(?<=[a-zA-Z])(?=\d)", " ", normalized)
+    no_doses = _STRENGTH_RE.sub(" ", prepped)
+    collapsed_spaces = re.sub(r"(?<=\d)\s+(?=\d)", "", no_doses)
+    collapsed_hyphens = re.sub(r"(?<=\d)[\s-]+(?=\d)", "", no_doses)
+    pat = rf"(?<!\d){re.escape(digits)}(?!\d)"
+    return bool(re.search(pat, collapsed_spaces) or re.search(pat, collapsed_hyphens))
 
 
 def _number_present_in_transcript(val: float, raw_transcript: str) -> bool:

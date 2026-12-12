@@ -549,6 +549,47 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertIn("Do not take this medication", d_allergy_dose.response_text)
         self.assertNotIn("cannot process this refill", d_allergy_dose.response_text)
 
+    def test_ambiguous_clarification_never_auto_refills_on_bare_followup(self) -> None:
+        # 1. multi_refill_clarify -> bare "Yes, refill it please" must NOT silently refill apixaban
+        sess1 = CallSession()
+        _, d1 = process_caller_request(
+            "Refill my apixaban and my atorvastatin", "P-101", self.store, session=sess1
+        )
+        self.assertEqual(d1.action, "multi_refill_clarify")
+        self.assertIsNone(sess1.pending_drug)
+        self.assertIsNone(sess1.pending_rx_id)
+
+        _, d2 = process_caller_request(
+            "Yes, refill it please", "P-101", self.store, session=sess1
+        )
+        self.assertNotEqual(d2.action, "refill_confirmed")
+        self.assertEqual(self._get_refills(self.store, "RX-4092"), 2)
+        self.assertEqual(self._get_refills(self.store, "RX-4093"), 3)
+
+        # Naming the chosen drug on Turn 3 seamlessly completes the refill
+        _, d3 = process_caller_request("Atorvastatin", "P-101", self.store, session=sess1)
+        self.assertEqual(d3.action, "refill_confirmed")
+        self.assertEqual(d3.drug_name, "atorvastatin")
+
+        # 2. clarify_strength -> bare "Yes, refill it" without strength must NOT bypass Gate 3e
+        sess2 = CallSession()
+        _, s1 = process_caller_request(
+            "Refill my apixaban 2.5 mg", "P-101", self.store, session=sess2
+        )
+        self.assertEqual(s1.action, "clarify_strength")
+        _, s2 = process_caller_request(
+            "Yes, refill it", "P-101", self.store, session=sess2
+        )
+        self.assertNotEqual(s2.action, "refill_confirmed")
+        self.assertEqual(self._get_refills(self.store, "RX-4092"), 2)
+
+        # Providing the explicit matching strength confirms cleanly
+        sess3 = CallSession()
+        process_caller_request("Refill my apixaban 2.5 mg", "P-101", self.store, session=sess3)
+        _, s3 = process_caller_request("5 mg", "P-101", self.store, session=sess3)
+        self.assertEqual(s3.action, "refill_confirmed")
+        self.assertEqual(s3.rx_id, "RX-4092")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

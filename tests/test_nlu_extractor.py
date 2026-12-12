@@ -550,6 +550,79 @@ class TestPostValidatorHallucinationBlocking(unittest.TestCase):
         self.assertEqual(validated.confidence, 1.0)
         self.assertTrue(validated.cleaned_text)
 
+    def test_layman_context_guard_and_dose_digit_rx_id_grounding(self):
+        # Allergy declaration must NOT ground a hallucinated antihistamine via layman "allergy"
+        allergy_halluc = NLUFrame(
+            cleaned_text="Refill my prescription, I have a penicillin allergy",
+            intent="refill",
+            target_drugs=["hydroxyzine"],
+            source="nvidia_nim",
+        )
+        v_allergy = post_validate_nlu_frame(
+            allergy_halluc, "Refill my prescription, I have a penicillin allergy", kg=self.kg
+        )
+        self.assertEqual(v_allergy.target_drugs, [])
+
+        # Genuine allergy medicine request SHOULD still ground via layman guard
+        allergy_valid = NLUFrame(
+            cleaned_text="Refill my allergy medicine",
+            intent="refill",
+            target_drugs=["hydroxyzine"],
+            source="nvidia_nim",
+        )
+        v_valid = post_validate_nlu_frame(
+            allergy_valid, "Refill my allergy medicine", kg=self.kg
+        )
+        self.assertEqual(v_valid.target_drugs, ["hydroxyzine"])
+
+        # Pain symptom declaration must NOT ground an NSAID via layman "pain"
+        pain_halluc = NLUFrame(
+            cleaned_text="I have chest pain",
+            intent="refill",
+            target_drugs=["ibuprofen"],
+            source="nvidia_nim",
+        )
+        v_pain = post_validate_nlu_frame(pain_halluc, "I have chest pain", kg=self.kg)
+        self.assertEqual(v_pain.target_drugs, [])
+
+        # Hallucinated RX-ID matching dosage digits ("500 mg") must be stripped
+        dose_rx = NLUFrame(
+            cleaned_text="Refill my metformin 500 mg",
+            intent="refill",
+            rx_id="RX-500",
+            target_drugs=["metformin"],
+            source="nvidia_nim",
+        )
+        v_dose_rx = post_validate_nlu_frame(
+            dose_rx, "Refill my metformin 500 mg", kg=self.kg
+        )
+        self.assertIsNone(v_dose_rx.rx_id)
+
+        # Partial digit substring ("RX-409" inside "4092") must be stripped
+        partial_rx = NLUFrame(
+            cleaned_text="Refill prescription 4092",
+            intent="refill",
+            rx_id="RX-409",
+            source="nvidia_nim",
+        )
+        v_partial = post_validate_nlu_frame(
+            partial_rx, "Refill prescription 4092", kg=self.kg
+        )
+        self.assertIsNone(v_partial.rx_id)
+
+        # Real RX-ID alongside dosage digits must be preserved
+        real_rx = NLUFrame(
+            cleaned_text="Refill my metformin 500 mg, RX-5002",
+            intent="refill",
+            rx_id="RX-5002",
+            target_drugs=["metformin"],
+            source="nvidia_nim",
+        )
+        v_real = post_validate_nlu_frame(
+            real_rx, "Refill my metformin 500 mg, RX-5002", kg=self.kg
+        )
+        self.assertEqual(v_real.rx_id, "RX-5002")
+
 
 if __name__ == "__main__":
     unittest.main()
