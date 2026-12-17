@@ -85,6 +85,10 @@ flowchart TD
 - **Noisy Telephony Regression Fixed (`eval-07-noisy-disfluency-rx`):** Under 8 kHz + 18 dB SNR noise, Gradium STT transcribed `RX-4092` as `"R, X dash 4092"`, exposing a comma-prefix gap in `extract_rx_id()`, now fixed and covered by unit tests.
 - *\*`eval-01` initially missed L1 on `"R, X-4, 092"`, fixed via the isolated date-guarded `compact_id` verifier view in `check_critical_tokens()`.*
 
+### Held-Out Generalization Suite (`rxvoice/heldout_eval.py`, 4 Unseen Patients `P-201..P-204`, 10 Unseen Rx)
+- **Live Gemini NLU (`0` Gradium credits, first-try blind pass):** **`10 / 10` (`100%`)** (`8/8` single-turn + `2/2` multi-turn, `771–1185 ms` NLU latency, `0` fallbacks, `10/10` SQLite state checks, `12/12` L4 token checks) across verbose 45-word rambling stories, brand-to-generic (`Synthroid`, `Celebrex`, `Lipitor`, `Zoloft`), `mcg` & 3-decimal doses (`levothyroxine 50 mcg`, `digoxin 0.125 mg`), unseen LASA (`clonidine`/`clonazepam`), DEA Schedule `C-II` (`oxycodone`), Pro-DUR early-refill + spoken date, specific-drug allergy cross-reactivity (`Ibuprofen` -> `Celebrex`), Pro-DUR profile DDI (`warfarin` + `fluconazole`), Poison Control (`1-800-222-1222`), and 2-turn verbose MFA + numeric DOB.
+- **Offline Deterministic Fallback (`0` LLM, `0` Gradium):** **`8 / 10`** (`2/2` multi-turn, `6/8` single-turn).
+
 ---
 
 ## Repository Structure
@@ -108,7 +112,8 @@ RxMedVoice/
 │   ├── normalizer.py               # 10-pass ISMP-safe ClinicalNormalizer
 │   ├── gradium_bridge.py           # Gradium REST/streaming TTS, boosted STT, 6-verifier L4
 │   ├── telemetry.py                # Zero-PHI per-stage TurnTelemetry & structured logging
-│   └── eval_harness.py             # A/B benchmark, 4-layer/multi-turn eval, 3-Gate rollout
+│   ├── eval_harness.py             # A/B benchmark, 4-layer/multi-turn eval, 3-Gate rollout
+│   └── heldout_eval.py             # Isolated 10-scenario held-out generalization suite (P-201..P-204)
 ├── data/
 │   ├── pharmacy_kg.json            # Compiled Clinical Knowledge Graph (< 100 KB)
 │   └── pharmacy.db                 # SQLite WAL pharmacy database
