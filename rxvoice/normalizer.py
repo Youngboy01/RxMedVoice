@@ -99,6 +99,22 @@ _SIG_CASE_SENSITIVE: Tuple[Tuple[str, str], ...] = (
 # Case-insensitive SIG patterns (clinically unambiguous)
 _SIG_CASE_INSENSITIVE: Tuple[Tuple[str, str], ...] = (
     (r"\bRx:\s*", "Prescription: "),
+    (r"(?<![A-Za-z0-9_.])p\.o\.?(?![A-Za-z0-9_.])(?!\s*box\b)", "by mouth"),
+    (r"(?<![A-Za-z0-9_.])b\.i\.d\.?(?![A-Za-z0-9_.])", "twice daily"),
+    (r"(?<![A-Za-z0-9_.])t\.i\.d\.?(?![A-Za-z0-9_.])", "three times daily"),
+    (r"(?<![A-Za-z0-9_.])q\.i\.d\.?(?![A-Za-z0-9_.])", "four times daily"),
+    (r"(?<![A-Za-z0-9_.])p\.r\.n\.?(?![A-Za-z0-9_.])", "as needed"),
+    (r"(?<![A-Za-z0-9_.])t\.i\.w\.?(?![A-Za-z0-9_.])", "three times weekly"),
+    (r"(?<![A-Za-z0-9_.])q\.w\.k\.?(?![A-Za-z0-9_.])", "once weekly"),
+    (r"(?<![A-Za-z0-9_.])q\.a\.m\.?(?![A-Za-z0-9_.])", "every morning"),
+    (r"(?<![A-Za-z0-9_.])q\.p\.m\.?(?![A-Za-z0-9_.])", "every evening"),
+    (r"(?<![A-Za-z0-9_.])a\.c\.?(?![A-Za-z0-9_.])", "before meals"),
+    (r"(?<![A-Za-z0-9_.])p\.c\.?(?![A-Za-z0-9_.])", "after meals"),
+    (r"(?<![A-Za-z0-9_.])s\.l\.?(?![A-Za-z0-9_.])", "under the tongue"),
+    (r"(?<![A-Za-z0-9_.])i\.m\.?(?![A-Za-z0-9_.])", "intramuscular"),
+    (r"(?<![A-Za-z0-9_.])s\.(?:c|q)\.?(?![A-Za-z0-9_.])", "subcutaneous"),
+    (r"(?<![A-Za-z0-9_.])o\.s\.?(?![A-Za-z0-9_.])", "left eye"),
+    (r"(?<![A-Za-z0-9_.])o\.u\.?(?![A-Za-z0-9_.])", "both eyes"),
     (r"\bBID\b", "twice daily"),
     (r"\bTID\b", "three times daily"),
     (r"\bQID\b", "four times daily"),
@@ -228,9 +244,17 @@ _DURATION_X_RE = re.compile(
 _Q_HOUR_RANGE_RE = re.compile(r"\bq(\d+)-(\d+)h\b", re.IGNORECASE)
 _Q_HOUR_SINGLE_RE = re.compile(r"\bq(\d+)h\b", re.IGNORECASE)
 _RELEASE_RE = re.compile(r"\b(?:ER|XR|SR)\b")
-_IV_RE = re.compile(r"\bIV\b")
-_OD_RE = re.compile(r"\bOD\b")
+_IV_RE = re.compile(r"\bIV\b|(?<![A-Za-z0-9_.])i\.v\.?(?![A-Za-z0-9_])", re.IGNORECASE)
+_OD_RE = re.compile(r"\bOD\b|(?<![A-Za-z0-9_.])o\.d\.?(?![A-Za-z0-9_])", re.IGNORECASE)
 _ST_RE = re.compile(r"\bSt\.")
+_HYPHEN_DRUG_RE = re.compile(r"\b([A-Za-z]{4,}(?:-[A-Za-z]{4,})+)\b")
+_COMBO_DRUG_STEMS: Tuple[str, ...] = (
+    "pril", "statin", "sartan", "olol", "prazole", "cillin", "mycin",
+    "dipine", "zepam", "triptan", "gliptin", "tinib", "zumab", "xaban",
+    "pram", "floxacin", "cycline", "conazole", "lukast", "glitazone",
+    "thiazide", "clavulanate", "trimethoprim", "hydrocodone", "oxycodone",
+    "acetaminophen", "sulbactam", "tazobactam", "cilastatin",
+)
 _ALNUM_WORD_RE = re.compile(r"[A-Za-z0-9]+")
 _WHITESPACE_RE = re.compile(r"\s+")
 
@@ -388,11 +412,14 @@ def _expand_context_guarded_sigs(
 
     text = _RELEASE_RE.sub(_repl_release, text)
 
-    # IV: expand ONLY when NOT preceded by stage/grade/type/class/schedule/phase
+    # IV: expand ONLY when NOT preceded by stage/grade/type/class/schedule/phase (case-sensitive for bare IV, CI for i.v.)
     def _repl_iv(m: re.Match) -> str:
+        tok_iv = m.group(0)
+        if "." not in tok_iv and tok_iv != "IV":
+            return tok_iv
         before = text[: m.start()]
         if _IV_GUARD_RE.search(before):
-            return m.group(0)
+            return tok_iv
         return "intravenous"
 
     text = _IV_RE.sub(_repl_iv, text)
@@ -401,13 +428,16 @@ def _expand_context_guarded_sigs(
     route_low = (route or "").strip().lower()
 
     def _repl_od(m: re.Match) -> str:
+        tok_od = m.group(0)
+        if "." not in tok_od and tok_od != "OD":
+            return tok_od
         if _NON_OPHTHALMIC_VEHICLE_RE.search(text):
-            return m.group(0)
+            return tok_od
         before_words = _ALNUM_WORD_RE.findall(text[: m.start()])
         window = " ".join(before_words[-6:])
         if route_low == "ophthalmic" or _OD_OPHTHALMIC_RE.search(window):
             return "right eye"
-        return m.group(0)
+        return tok_od
 
     text = _OD_RE.sub(_repl_od, text)
 
@@ -451,8 +481,17 @@ class ClinicalNormalizer:
         self._known_drug_surfaces.update(d.lower() for d in self.phonetic_lexicon)
 
         self._phonetic_patterns: List[Tuple[str, re.Pattern, str]] = [
-            (drug.lower(), re.compile(rf"\b{re.escape(drug)}\b", re.IGNORECASE), respelling)
-            for drug, respelling in self.phonetic_lexicon.items()
+            (
+                drug.lower(),
+                re.compile(
+                    r"\b" + r"[-\s]+".join(re.escape(part) for part in drug.split("-")) + r"\b",
+                    re.IGNORECASE,
+                ),
+                respelling,
+            )
+            for drug, respelling in sorted(
+                self.phonetic_lexicon.items(), key=lambda kv: len(kv[0]), reverse=True
+            )
         ]
 
     def _load_prefer_phonetic(self, kg: PharmacyKG) -> None:
@@ -545,15 +584,40 @@ class ClinicalNormalizer:
         for pattern_re, replacement in _SIG_CASE_INSENSITIVE_COMPILED:
             out = pattern_re.sub(replacement, out)
 
+        # De-hyphenate combination drug names so TTS never reads '-' aloud as "dash"
+        def _repl_combo_hyphen(m: re.Match) -> str:
+            full = m.group(1)
+            parts = full.split("-")
+            low = full.lower()
+            if (
+                low in self._known_drug_surfaces
+                or all(p.lower() in self._known_drug_surfaces for p in parts)
+                or (
+                    not parts[1][0].isupper()
+                    and any(p.lower().endswith(_COMBO_DRUG_STEMS) for p in parts)
+                )
+            ):
+                return " ".join(parts)
+            return full
+
+        out = _HYPHEN_DRUG_RE.sub(_repl_combo_hyphen, out)
+
         # Pass 10 — Targeted & Shift-Left Phonetic Respelling
         if self._phonetic_patterns:
             if use_phonetics:
-                target_set = (
-                    {t.lower().strip() for t in phonetic_targets if t and t.strip()}
-                    | self.prefer_phonetic_drugs
-                    if phonetic_targets is not None
-                    else None
-                )
+                if phonetic_targets is not None:
+                    target_set: Optional[Set[str]] = set(self.prefer_phonetic_drugs)
+                    for raw_t in phonetic_targets:
+                        t_low = (raw_t or "").lower().strip()
+                        if not t_low:
+                            continue
+                        target_set.add(t_low)
+                        if "-" in t_low and t_low not in self.phonetic_lexicon:
+                            for part in t_low.split("-"):
+                                if part:
+                                    target_set.add(part)
+                else:
+                    target_set = None
             elif self.prefer_phonetic_drugs:
                 target_set = set(self.prefer_phonetic_drugs)
             else:
@@ -564,7 +628,8 @@ class ClinicalNormalizer:
                 for drug_low, pattern_re, respelling in self._phonetic_patterns:
                     if target_set is not None and drug_low not in target_set:
                         continue
-                    if drug_low not in out_low:
+                    drug_spaced = drug_low.replace("-", " ")
+                    if drug_low not in out_low and drug_spaced not in out_low:
                         continue
                     out = pattern_re.sub(respelling, out)
 
@@ -584,7 +649,7 @@ class ClinicalNormalizer:
         if _SIG_TAPER_RE.search(sig_str):
             return None
         route_low = (route or "").strip().lower()
-        if re.search(r"\bOD\b", sig_str, re.IGNORECASE):
+        if re.search(r"\bOD\b|(?<![A-Za-z0-9_.])o\.d\.?(?![A-Za-z0-9_])", sig_str, re.IGNORECASE):
             if _NON_OPHTHALMIC_VEHICLE_RE.search(sig_str):
                 return None
             if route_low != "ophthalmic" and not _OD_OPHTHALMIC_RE.search(sig_str):

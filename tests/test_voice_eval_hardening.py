@@ -55,9 +55,11 @@ from rxvoice.gradium_bridge import (
     InMemoryCallBudget,
     PlaybackGate,
     SQLiteCallBudget,
+    SpeechToken,
     SynthesisResult,
     VoiceTransport,
     _check_pcm_integrity,
+    _patch_wav_header,
     _run_async_sync,
     canonicalize_speech_stream,
     check_critical_tokens,
@@ -642,6 +644,180 @@ class TestEvalAndTelemetryCluster6(unittest.TestCase):
             sq_budget.reserve(tts_calls=1, tts_chars=10)
             with self.assertRaises(BudgetExceededError):
                 sq_budget.reserve(tts_calls=1, tts_chars=10)
+
+    def test_live_gradium_protocol_normalizer_and_verifier_regressions(self) -> None:
+        # 1. REST TTS 0x7FFFFFFF placeholder header patching + CallBudget + Pass-1 verification
+        good = _sine_wav(1.5)
+        unpatched = bytearray(good)
+        unpatched[4:8] = struct.pack("<I", 0x7FFFFFFF)
+        d_pos = bytes(unpatched).find(b"data", 12)
+        unpatched[d_pos + 4 : d_pos + 8] = struct.pack("<I", 0x7FFFFFFF)
+
+        budget = InMemoryCallBudget(max_tts_calls=1, max_stt_calls=1, max_stt_audio_sec=10.0)
+        bridge = GradiumBridge(api_key="dummy-key", kg=self.kg, budget=budget)
+        self.addCleanup(bridge.close)
+
+        fake_post_resp = MagicMock()
+        fake_post_resp.content = bytes(unpatched)
+        fake_post_resp.headers = {"X-Gradium-Session-Id": "sess-1"}
+        fake_post_resp.raise_for_status = MagicMock()
+
+        with patch("rxvoice.gradium_bridge.requests.post", return_value=fake_post_resp) as mock_post, patch.object(
+            bridge,
+            "stt_wav",
+            return_value=("Confirmed prescription R X 4 0 9 2 for apixaban 5 milligrams.", 12.0),
+        ):
+            res = bridge.speak_and_verify(
+                "Confirmed prescription RX-4092 for apixaban 5 mg.",
+                critical_tokens=["RX-4092", "apixaban", "5 mg"],
+                voice_id="voice-1",
+            )
+        self.assertEqual(mock_post.call_count, 1)
+        self.assertEqual(res.retry_count, 0)
+        self.assertEqual(res.verification_status, "verified")
+        self.assertTrue(res.layer4_passed)
+        self.assertAlmostEqual(res.duration_sec, 1.5, places=2)
+        self.assertTrue(_check_pcm_integrity(res.wav_bytes, res.spoken_text)[0])
+        # Genuine truncation with finite header must NOT be masked by _patch_wav_header
+        self.assertEqual(_check_pcm_integrity(_patch_wav_header(good[:-200]), "Confirmed."), (False, "truncated_pcm_buffer"))
+
+        # 2. Dotted Latin SIG abbreviations expand cleanly (and P.O. Box stays intact)
+        norm = ClinicalNormalizer(kg=self.kg)
+        self.assertEqual(
+            norm.normalize("Take 1 tablet p.o. b.i.d. p.r.n."),
+            "Take 1 tablet by mouth twice daily as needed",
+        )
+        self.assertEqual(
+            normalize_clinical_sig("Take 1 tablet p.o. b.i.d. p.r.n.", normalizer=norm),
+            "Take 1 tablet by mouth twice daily as needed",
+        )
+        self.assertEqual(norm.normalize("Mail to P.O. Box 123."), "Mail to P.O. Box 123.")
+        self.assertEqual(norm.normalize("Give 10 mg i.v. t.i.d. a.c."), "Give 10 milligrams intravenous three times daily before meals")
+
+        # 3. Hyphenated combo drugs: de-hyphenation + full-component phonetic retry + STT drift
+        self.assertEqual(
+            norm.normalize("losartan-hydrochlorothiazide 50 mg/12.5 mg"),
+            "losartan hydrochlorothiazide 50 milligrams and 12 point five milligrams",
+        )
+        self.assertEqual(
+            norm.normalize("amoxicillin-clavulanate 875 mg/125 mg"),
+            "amoxicillin clavulanate 875 milligrams and 125 milligrams",
+        )
+        retry_losartan = norm.normalize(
+            "losartan-hydrochlorothiazide 50 mg/12.5 mg",
+            use_phonetics=True,
+            phonetic_targets=["losartan-hydrochlorothiazide"],
+        )
+        self.assertIn("loh-sar-tan", retry_losartan)
+        self.assertIn("hy-dro-klor-oh-thy-uh-zide", retry_losartan)
+        self.assertNotIn("losartan-", retry_losartan.lower())
+
+        for exp_s, rt_s, crit in (
+            (
+                "Refilled losartan hydrochlorothiazide 50 milligrams and 12 point 5 milligrams.",
+                "Refilled losartan dash hydrochlorotheazide 50 milligrams and 12 point 5 milligrams.",
+                ["losartan-hydrochlorothiazide", "50 mg/12.5 mg"],
+            ),
+            (
+                "Refilled losartan hydrochlorothiazide.",
+                "Refilled losartin dash hydrochlorotheazide.",
+                ["losartan-hydrochlorothiazide"],
+            ),
+            (
+                "Refilled amoxicillin clavulanate 875 milligrams and 125 milligrams.",
+                "Refilled amoxicillin clovulinate 875 milligrams and 125 milligrams.",
+                ["amoxicillin-clavulanate", "875 mg/125 mg"],
+            ),
+            (
+                "Refilled amoxicillin clavulanate.",
+                "Refilled amoxicillin clavulunate.",
+                ["amoxicillin-clavulanate"],
+            ),
+        ):
+            ok_cb, issues_cb = verify_readback(exp_s, rt_s, kg=self.kg, critical_tokens=crit)
+            self.assertTrue(ok_cb, f"Expected combo pass for {rt_s!r}, got {issues_cb}")
+        self.assertFalse(
+            verify_readback(
+                "Refilled amoxicillin clavulanate.",
+                "Refilled amoxicillin ibuprofen.",
+                kg=self.kg,
+                critical_tokens=["amoxicillin-clavulanate"],
+            )[0]
+        )
+
+        # 4. Numeric & compound ordinal date parsing ("January 15th, 2027" -> 2027-01-15)
+        for spoken_dt in (
+            "Eligible on January 15th, 2027.",
+            "Eligible on January fifteenth, 2027.",
+            "Eligible on January 1st, 2027.",
+            "Eligible on January 2nd, 2027.",
+            "Eligible on January 3rd, 2027.",
+        ):
+            dt_tokens = [t for t in canonicalize_speech_stream(spoken_dt, kg=self.kg) if t.kind == "DATE"]
+            self.assertEqual(len(dt_tokens), 1, f"Failed date parse on {spoken_dt!r}")
+        self.assertTrue(
+            verify_readback(
+                "Eligible on January 15, 2027.",
+                "Eligible on January 15th, 2027.",
+                kg=self.kg,
+                critical_tokens=["01/15/2027", "2027-01-15"],
+            )[0]
+        )
+        self.assertEqual(
+            [t for t in canonicalize_speech_stream("January twenty-first, 2027.", kg=self.kg) if t.kind == "DATE"],
+            [SpeechToken("DATE", (2027, 1, 21))],
+        )
+
+        # 5. Acoustic drift on OOV/non-LASA/LASA drugs & caller Rx-ID 'R X dash 4092' / 'Eliquis'->'Aliquis'
+        self.assertTrue(
+            verify_readback(
+                "Refilled empagliflozin 10 milligrams.",
+                "Refilled empigloflozin 10 milligrams.",
+                kg=self.kg,
+                critical_tokens=["empagliflozin"],
+            )[0]
+        )
+        self.assertTrue(
+            verify_readback(
+                "Refilled apixaban 5 milligrams.",
+                "Refilled a Pixaban 5 milligrams.",
+                kg=self.kg,
+                critical_tokens=["apixaban"],
+            )[0]
+        )
+        # Pass 1 LASA drift hydralazine -> hydrolyzine MUST reject; Pass 2 hydraluzine/hydroxazine MUST pass
+        self.assertFalse(
+            verify_readback(
+                "Please confirm whether you mean hydralazine or hydroxyzine.",
+                "Please confirm whether you mean hydrolyzine or hydroxazine.",
+                kg=self.kg,
+                critical_tokens=["hydralazine", "hydroxyzine"],
+            )[0]
+        )
+        self.assertTrue(
+            verify_readback(
+                "Please confirm whether you mean hydralazine or hydroxyzine.",
+                "Please confirm whether you mean hydraluzine or hydroxazine.",
+                kg=self.kg,
+                critical_tokens=["hydralazine", "hydroxyzine"],
+            )[0]
+        )
+        self.assertFalse(
+            verify_readback(
+                "Refilled hydralazine.",
+                "Refilled hydroxyzine.",
+                kg=self.kg,
+                critical_tokens=["hydralazine"],
+            )[0]
+        )
+        # Caller STT verification: Eliquis -> Aliquis and R X dash 4092
+        self.assertTrue(
+            verify_caller_stt(
+                "Refill my Eliquis 5 mg, prescription RX-4092.",
+                "Refill my Aliquis 5 milligrams, prescription R X dash 4092.",
+                kg=self.kg,
+            )[0]
+        )
 
 
 if __name__ == "__main__":

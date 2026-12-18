@@ -520,14 +520,31 @@ def _check_pcm_integrity(wav_bytes: bytes, spoken_text: str) -> Tuple[bool, str]
 
 
 def _patch_wav_header(wav_bytes: bytes) -> bytes:
-    """Fix placeholder 0x7FFFFFFF/0xFFFFFFFF RIFF & data chunk sizes in streamed WAVs."""
+    """Fix placeholder 0x7FFFFFFF/0xFFFFFFFF RIFF & data chunk sizes in REST/streamed WAVs."""
     if len(wav_bytes) >= 44 and wav_bytes[:4] == b"RIFF" and wav_bytes[8:12] == b"WAVE":
-        data_pos = wav_bytes.find(b"data", 12)
+        riff_size = struct.unpack_from("<I", wav_bytes, 4)[0]
+        data_pos = -1
+        pos = 12
+        while pos + 8 <= len(wav_bytes):
+            chunk_id = wav_bytes[pos : pos + 4]
+            chunk_sz = struct.unpack_from("<I", wav_bytes, pos + 4)[0]
+            if chunk_id == b"data":
+                data_pos = pos
+                break
+            if chunk_sz in (0x7FFFFFFF, 0xFFFFFFFF):
+                break
+            pos += 8 + chunk_sz + (chunk_sz & 1)
+        if data_pos == -1:
+            data_pos = wav_bytes.find(b"data", 12)
         if data_pos != -1 and data_pos + 8 <= len(wav_bytes):
-            buf = bytearray(wav_bytes)
-            buf[4:8] = struct.pack("<I", len(wav_bytes) - 8)
-            buf[data_pos + 4 : data_pos + 8] = struct.pack("<I", len(wav_bytes) - (data_pos + 8))
-            return bytes(buf)
+            data_size = struct.unpack_from("<I", wav_bytes, data_pos + 4)[0]
+            if riff_size in (0x7FFFFFFF, 0xFFFFFFFF) or data_size in (0x7FFFFFFF, 0xFFFFFFFF):
+                buf = bytearray(wav_bytes)
+                buf[4:8] = struct.pack("<I", len(wav_bytes) - 8)
+                buf[data_pos + 4 : data_pos + 8] = struct.pack(
+                    "<I", len(wav_bytes) - (data_pos + 8)
+                )
+                return bytes(buf)
     return wav_bytes
 
 
@@ -984,6 +1001,7 @@ def _lex_raw_items(text: str) -> List[Tuple[str, bool]]:
         r"|[A-Za-z]{2,5}-\d{3,10}"
         r"|\d+(?:\.\d+)?/\d+(?:\.\d+)?"
         r"|\.\d+"
+        r"|\d{1,2}(?:st|nd|rd|th|ST|ND|RD|TH)\b"
         r"|\d+(?:\.\d+)?"
         r"|[A-Za-z0-9\u00b2\u00b3\u00b9\u2070-\u2089\uff10-\uff19]+"
         r"|[,/;]"
@@ -1000,10 +1018,12 @@ _KNOWN_UNHYPHENATED_RX_PREFIXES: FrozenSet[str] = frozenset({
 })
 
 
-def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> List[SpeechToken]:
-    """Tokenize raw/normalized/STT clinical speech into typed canonical SpeechTokens (C15, H6)."""
+def _canonicalize_speech_stream_with_surfaces(
+    text: str, kg: Optional[PharmacyKG] = None
+) -> Tuple[List[SpeechToken], List[str]]:
+    """Tokenize raw/normalized/STT clinical speech into (SpeechTokens, raw_surfaces) (C15, H6)."""
     if not text or not str(text).strip():
-        return []
+        return [], []
 
     (
         surface_to_canon,
@@ -1020,8 +1040,13 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
     items = [p[0] for p in raw_pairs]
     uppers = [p[1] for p in raw_pairs]
     tokens: List[SpeechToken] = []
+    surfaces: List[str] = []
     n = len(items)
     i = 0
+
+    def _emit(tok: SpeechToken, surf: str) -> None:
+        tokens.append(tok)
+        surfaces.append(surf)
 
     def _consume_release_mod(idx: int) -> Tuple[Optional[str], int]:
         if idx >= n:
@@ -1035,16 +1060,16 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             return _RELEASE_PHRASES[one], 1
         return None, 0
 
-    def _extract_digit_run_for_phone(start: int) -> Tuple[Optional[str], int]:
-        """Collect single/chunked digit runs separated by spaces/commas/hyphens (no letters/dates)."""
+    def _extract_digit_run_for_phone(start: int, *, allow_dash: bool = False) -> Tuple[Optional[str], int]:
+        """Collect single/chunked digit runs separated by spaces/commas(/dash for Rx-IDs)."""
         digits_parts: List[str] = []
         j = start
         last_digit_idx = -1
         while j < n:
             it = items[j]
-            if it in (",", "/"):
-                if it == "/":
-                    break
+            if it == "/" :
+                break
+            if it == "," or (allow_dash and it in ("dash", "hyphen")):
                 j += 1
                 continue
             if re.fullmatch(r"\d+", it):
@@ -1069,7 +1094,7 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
 
         # 0. Reject non-ASCII digits immediately via INVALID_NUM
         if _has_non_ascii_digit(tok):
-            tokens.append(SpeechToken("INVALID_NUM", tok))
+            _emit(SpeechToken("INVALID_NUM", tok), tok)
             i += 1
             continue
 
@@ -1078,9 +1103,9 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             y_s, m_s, d_s = tok.split("-")
             try:
                 dt = datetime(int(y_s), int(m_s), int(d_s))
-                tokens.append(SpeechToken("DATE", (dt.year, dt.month, dt.day)))
+                _emit(SpeechToken("DATE", (dt.year, dt.month, dt.day)), tok)
             except ValueError:
-                tokens.append(SpeechToken("INVALID_DATE", tok))
+                _emit(SpeechToken("INVALID_DATE", tok), tok)
             i += 1
             continue
 
@@ -1088,17 +1113,19 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             m_s, d_s, y_s = tok.split("/")
             try:
                 dt = datetime(int(y_s), int(m_s), int(d_s))
-                tokens.append(SpeechToken("DATE", (dt.year, dt.month, dt.day)))
+                _emit(SpeechToken("DATE", (dt.year, dt.month, dt.day)), tok)
             except ValueError:
-                tokens.append(SpeechToken("INVALID_DATE", tok))
+                _emit(SpeechToken("INVALID_DATE", tok), tok)
             i += 1
             continue
 
-        # 1b. Spoken Month Date ("December 20, 2026", "December 20th 2026", "May 2 2026")
+        # 1b. Spoken Month Date ("December 20, 2026", "January 15th, 2027", "January twenty-first, 2027", "May 2 2026")
         if tok in _MONTH_MAP:
             month_num = _MONTH_MAP[tok]
             j = i + 1
             if j < n and items[j] == ",":
+                j += 1
+            if j < n and items[j] == "the":
                 j += 1
             day_num: Optional[int] = None
             if j < n:
@@ -1109,6 +1136,14 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
                 elif items[j] in _ORDINAL_WORDS:
                     day_num = _ORDINAL_WORDS[items[j]]
                     j += 1
+                elif (
+                    items[j] in ("twenty", "thirty")
+                    and j + 1 < n
+                    and items[j + 1] in _ORDINAL_WORDS
+                    and 1 <= _ORDINAL_WORDS[items[j + 1]] <= 9
+                ):
+                    day_num = (20 if items[j] == "twenty" else 30) + _ORDINAL_WORDS[items[j + 1]]
+                    j += 2
                 else:
                     d_val, d_cons = _parse_int_words(items, j)
                     if d_val is not None and 1 <= d_val <= 31:
@@ -1119,30 +1154,31 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
                     j += 1
                 if j < n and re.fullmatch(r"\d{4}", items[j]):
                     year_num = int(items[j])
+                    surf_dt = " ".join(items[i : j + 1])
                     try:
                         dt = datetime(year_num, month_num, day_num)
-                        tokens.append(SpeechToken("DATE", (dt.year, dt.month, dt.day)))
+                        _emit(SpeechToken("DATE", (dt.year, dt.month, dt.day)), surf_dt)
                     except ValueError:
-                        tokens.append(SpeechToken("INVALID_DATE", f"{tok} {day_num} {year_num}"))
+                        _emit(SpeechToken("INVALID_DATE", f"{tok} {day_num} {year_num}"), surf_dt)
                     i = j + 1
                     continue
 
-        # 2. Alphanumeric Rx-ID (literal e.g. "rx-4092", "med-7319", or spaced/chunked "r, x-4, 092", "are x 4 0 9 2")
+        # 2. Alphanumeric Rx-ID (literal e.g. "rx-4092", "med-7319", or spaced/chunked "r, x-4, 092", "r x dash 4092", "are x 4 0 9 2")
         m_rx = re.fullmatch(r"([a-z]{2,5})-(\d{3,10})", tok)
         if m_rx and m_rx.group(1) not in _RX_DENYLIST:
-            tokens.append(SpeechToken("RX_ID", (m_rx.group(1), m_rx.group(2))))
+            _emit(SpeechToken("RX_ID", (m_rx.group(1), m_rx.group(2))), tok)
             i += 1
             continue
 
         # Joined alpha+digits like "rx4092"
         m_rx_joined = re.fullmatch(r"([a-z]{2,5})(\d{3,10})", tok)
         if m_rx_joined and m_rx_joined.group(1) not in _RX_DENYLIST:
-            tokens.append(SpeechToken("RX_ID", (m_rx_joined.group(1), m_rx_joined.group(2))))
+            _emit(SpeechToken("RX_ID", (m_rx_joined.group(1), m_rx_joined.group(2))), tok)
             i += 1
             continue
 
         # Spaced/homophone Rx-ID prefix ("r x", "r, x", "m e d", "are x", "our x", "are ex", "our ex")
-        # or explicit un-hyphenated Rx prefix (known prefix or uppercase like "RX 40 92", "ID 234")
+        # or explicit un-hyphenated Rx prefix (known prefix or uppercase like "RX 40 92", "RX dash 4092", "ID 234")
         rx_pfx: Optional[str] = None
         rx_pfx_end = i
         if tok in ("are", "our", "r") and i + 1 < n and items[i + 1] in ("x", "ex"):
@@ -1154,7 +1190,7 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             and (tok in _KNOWN_UNHYPHENATED_RX_PREFIXES or uppers[i])
         ):
             j = i + 1
-            if j < n and items[j] == ",":
+            while j < n and items[j] in (",", "dash", "hyphen"):
                 j += 1
             if j < n and (re.fullmatch(r"\d+", items[j]) or items[j] in _SINGLE_DIGIT_WORDS):
                 rx_pfx = tok
@@ -1178,9 +1214,9 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
                     rx_pfx_end = j
 
         if rx_pfx is not None:
-            dig_str, dig_cons = _extract_digit_run_for_phone(rx_pfx_end)
+            dig_str, dig_cons = _extract_digit_run_for_phone(rx_pfx_end, allow_dash=True)
             if dig_str is not None and 3 <= len(dig_str) <= 10:
-                tokens.append(SpeechToken("RX_ID", (rx_pfx, dig_str)))
+                _emit(SpeechToken("RX_ID", (rx_pfx, dig_str)), " ".join(items[i : rx_pfx_end + dig_cons]))
                 i = rx_pfx_end + dig_cons
                 continue
 
@@ -1189,7 +1225,7 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             # Guard against "911 mg" or "911 refills"
             nxt = items[i + 1] if i + 1 < n else ""
             if nxt not in _CANON_UNIT_MAP and nxt not in ("tablet", "tablets", "pill", "pills", "refill", "refills"):
-                tokens.append(SpeechToken("PHONE", tok))
+                _emit(SpeechToken("PHONE", tok), tok)
                 i += 1
                 continue
 
@@ -1200,11 +1236,11 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             if dig_run in ("911", "988") and not is_dose_next and nxt_after not in (
                 "tablet", "tablets", "pill", "pills", "refill", "refills"
             ):
-                tokens.append(SpeechToken("PHONE", dig_run))
+                _emit(SpeechToken("PHONE", dig_run), " ".join(items[i : i + dig_cons]))
                 i += dig_cons
                 continue
             if len(dig_run) >= 7 and not is_dose_next:
-                tokens.append(SpeechToken("PHONE", dig_run))
+                _emit(SpeechToken("PHONE", dig_run), " ".join(items[i : i + dig_cons]))
                 i += dig_cons
                 continue
 
@@ -1227,33 +1263,39 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
                             expected_conn = "per" if u2 in _PER_DENOM_UNITS else "and"
                             # Require matching connector semantics when explicit words ("per"/"and") are spoken
                             if conn_raw == "/" or conn_raw == expected_conn:
-                                tokens.append(SpeechToken("RATIO", (num_val, u1, expected_conn, den_val, u2)))
+                                _emit(
+                                    SpeechToken("RATIO", (num_val, u1, expected_conn, den_val, u2)),
+                                    " ".join(items[i : u2_idx + 1]),
+                                )
                                 i = u2_idx + 1
                                 continue
                     else:
                         u2 = _CANON_UNIT_MAP.get(items[m_idx]) if m_idx < n else None
                         if u2 and u2 in _PER_DENOM_UNITS and conn_raw in ("/", "per"):
-                            tokens.append(SpeechToken("RATIO", (num_val, u1, "per", Fraction(1), u2)))
+                            _emit(
+                                SpeechToken("RATIO", (num_val, u1, "per", Fraction(1), u2)),
+                                " ".join(items[i : m_idx + 1]),
+                            )
                             i = m_idx + 1
                             continue
 
-                tokens.append(SpeechToken("DOSE", (num_val, u1)))
+                _emit(SpeechToken("DOSE", (num_val, u1)), " ".join(items[i : j + 1]))
                 i = j + 1
                 continue
 
-            tokens.append(SpeechToken("NUMBER", num_val))
+            _emit(SpeechToken("NUMBER", num_val), " ".join(items[i : j]))
             i = j
             continue
 
         # 5. Orphaned clinical unit
         if tok in _CANON_UNIT_MAP and tok not in ("hr", "h", "hour", "hours", "day", "days", "min", "minute", "minutes", "l"):
-            tokens.append(SpeechToken("UNIT", _CANON_UNIT_MAP[tok]))
+            _emit(SpeechToken("UNIT", _CANON_UNIT_MAP[tok]), tok)
             i += 1
             continue
 
         # 6. Negation
         if tok in _NEGATION_WORDS:
-            tokens.append(SpeechToken("NEGATION", "NOT"))
+            _emit(SpeechToken("NEGATION", "NOT"), tok)
             i += 1
             continue
 
@@ -1283,7 +1325,10 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             canon_drug, base_rel, consumed = matched_drug
             post_rel, rel_cons = _consume_release_mod(i + consumed)
             final_rel = post_rel or base_rel
-            tokens.append(SpeechToken("DRUG", (canon_drug, final_rel)))
+            _emit(
+                SpeechToken("DRUG", (canon_drug, final_rel)),
+                " ".join(items[i : i + consumed]),
+            )
             i += consumed + rel_cons
             continue
 
@@ -1298,7 +1343,7 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
                 matched_allergen = (allergen_map[phrase], span_len)
                 break
         if matched_allergen is not None:
-            tokens.append(SpeechToken("ALLERGEN", matched_allergen[0]))
+            _emit(SpeechToken("ALLERGEN", matched_allergen[0]), " ".join(items[i : i + matched_allergen[1]]))
             i += matched_allergen[1]
             continue
 
@@ -1307,9 +1352,15 @@ def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> Li
             i += 1
             continue
         norm_w = _US_UK_WORD_MAP.get(tok, tok)
-        tokens.append(SpeechToken("WORD", norm_w))
+        _emit(SpeechToken("WORD", norm_w), tok)
         i += 1
 
+    return tokens, surfaces
+
+
+def canonicalize_speech_stream(text: str, kg: Optional[PharmacyKG] = None) -> List[SpeechToken]:
+    """Tokenize raw/normalized/STT clinical speech into typed canonical SpeechTokens (C15, H6)."""
+    tokens, _ = _canonicalize_speech_stream_with_surfaces(text, kg=kg)
     return tokens
 
 
@@ -1370,6 +1421,139 @@ def _oov_acoustic_match(expected_word: str, candidate_word: str, kg: Optional[Ph
     return poca >= 0.82 and ratio >= 0.80
 
 
+def _drug_token_matches_word(
+    canon_d: str,
+    exp_rel: Optional[str],
+    exp_surface: str,
+    cand_word: str,
+    kg: Optional[PharmacyKG],
+) -> bool:
+    """Verify STT acoustic drift on a drug token with strict LASA hard-reject & margin (C15)."""
+    if exp_rel is not None or not cand_word or not cand_word.isalpha():
+        return False
+    cand_clean = re.sub(r"[^a-z]", "", cand_word.lower())
+    if len(cand_clean) < 4:
+        return False
+
+    resolved_kg = kg if kg is not None else _get_default_kg()
+    lasa_twins: Set[str] = set()
+    if resolved_kg is not None:
+        if (
+            cand_clean in resolved_kg.drugs
+            or cand_clean in resolved_kg.brand_to_drug
+            or cand_clean in resolved_kg.warning_only_lasa_terms
+        ):
+            return False
+        for ref in (canon_d, exp_surface):
+            if ref:
+                for edge in resolved_kg.get_lasa_neighbors(ref):
+                    if edge.other:
+                        lasa_twins.add(edge.other.lower())
+        if not lasa_twins:
+            status, _ = resolved_kg.resolve_term(cand_clean)
+            if status == "ambiguous_lasa":
+                return False
+
+    refs: List[str] = []
+    for raw_ref in (canon_d, exp_surface):
+        ref_clean = re.sub(r"[^a-z]", "", (raw_ref or "").lower())
+        if ref_clean and ref_clean not in refs:
+            refs.append(ref_clean)
+    if not refs:
+        return False
+
+    if lasa_twins:
+        twin_cleans = [re.sub(r"[^a-z]", "", tw) for tw in lasa_twins if re.sub(r"[^a-z]", "", tw)]
+        for ref in refs:
+            t_score = difflib.SequenceMatcher(None, cand_clean, ref).ratio()
+            if t_score >= 0.85:
+                max_twin = max(
+                    (difflib.SequenceMatcher(None, cand_clean, tc).ratio() for tc in twin_cleans),
+                    default=0.0,
+                )
+                if t_score > max_twin + 0.05:
+                    return True
+        return False
+
+    for ref in refs:
+        if (
+            poca_similarity(ref, cand_clean) >= 0.82
+            and difflib.SequenceMatcher(None, ref, cand_clean).ratio() >= 0.80
+        ):
+            return True
+    return False
+
+
+def _match_drug_slice_to_rt(
+    exp_slice: Sequence[SpeechToken],
+    exp_surf_slice: Sequence[str],
+    rt_slice: Sequence[SpeechToken],
+    kg: Optional[PharmacyKG],
+    *,
+    preceded_by_drug: bool = False,
+) -> bool:
+    """Match 1+ expected DRUG tokens against acoustic STT drift or combo splits in rt_slice."""
+    if not exp_slice or not rt_slice or not all(t.kind == "DRUG" for t in exp_slice):
+        return False
+
+    # 1. Single DRUG -> single WORD
+    if len(exp_slice) == 1 and len(rt_slice) == 1 and rt_slice[0].kind == "WORD":
+        canon_d, exp_rel = exp_slice[0].value
+        return _drug_token_matches_word(canon_d, exp_rel, exp_surf_slice[0], str(rt_slice[0].value), kg)
+
+    # Strip spoken "dash"/"hyphen" separators only when aligning multi-part combo drugs
+    rt_no_dash = [t for t in rt_slice if not (t.kind == "WORD" and t.value in ("dash", "hyphen"))]
+    has_dash = len(rt_no_dash) < len(rt_slice)
+
+    # 2. Single hyphenated combo DRUG ("amoxicillin-clavulanate") -> component DRUG/WORD tokens
+    if len(exp_slice) == 1:
+        canon_d, exp_rel = exp_slice[0].value
+        if "-" in canon_d and exp_rel is None:
+            parts = [p for p in canon_d.split("-") if p]
+            if len(rt_no_dash) == len(parts):
+                all_ok = True
+                for part, rt_tok in zip(parts, rt_no_dash):
+                    if rt_tok.kind == "DRUG":
+                        if rt_tok.value[0] != part or rt_tok.value[1] is not None:
+                            all_ok = False
+                            break
+                    elif rt_tok.kind == "WORD":
+                        if not _drug_token_matches_word(part, None, part, str(rt_tok.value), kg):
+                            all_ok = False
+                            break
+                    else:
+                        all_ok = False
+                        break
+                if all_ok:
+                    return True
+
+        # 2b. Second component after a matched DRUG ("losartan" + ["dash", "hydrochlorotheazide"])
+        if preceded_by_drug and has_dash and len(rt_no_dash) == 1:
+            rt_tok = rt_no_dash[0]
+            if rt_tok.kind == "WORD":
+                return _drug_token_matches_word(canon_d, exp_rel, exp_surf_slice[0], str(rt_tok.value), kg)
+
+        # 2c. Single DRUG split into 2..4 WORD fragments ("a pix a ban")
+        if 2 <= len(rt_slice) <= 4 and all(t.kind == "WORD" for t in rt_slice):
+            joined = "".join(str(t.value) for t in rt_slice)
+            return _drug_token_matches_word(canon_d, exp_rel, exp_surf_slice[0], joined, kg)
+        return False
+
+    # 3. Multiple adjacent DRUG tokens (e.g. ["losartan", "hydrochlorothiazide"] vs ["losartin", "dash", "hydrochlorotheazide"])
+    if len(rt_no_dash) == len(exp_slice):
+        for idx_k, (e_tok, r_tok) in enumerate(zip(exp_slice, rt_no_dash)):
+            if e_tok == r_tok:
+                continue
+            if r_tok.kind == "WORD":
+                canon_d, exp_rel = e_tok.value
+                if not _drug_token_matches_word(canon_d, exp_rel, exp_surf_slice[idx_k], str(r_tok.value), kg):
+                    return False
+            else:
+                return False
+        return True
+    return False
+
+
 def verify_readback(
     expected_spoken: str,
     roundtrip_text: str,
@@ -1377,8 +1561,8 @@ def verify_readback(
     critical_tokens: Optional[List[str]] = None,
 ) -> Tuple[bool, List[str]]:
     """Verify full clinical readback fidelity via single-stream ordered alignment + critical tokens (C15)."""
-    exp_raw = canonicalize_speech_stream(expected_spoken, kg=kg)
-    rt_raw = canonicalize_speech_stream(roundtrip_text, kg=kg)
+    exp_raw, exp_raw_surf = _canonicalize_speech_stream_with_surfaces(expected_spoken, kg=kg)
+    rt_raw, _ = _canonicalize_speech_stream_with_surfaces(roundtrip_text, kg=kg)
 
     issues: List[str] = []
     if any(t.kind in ("INVALID_DATE", "INVALID_NUM") for t in rt_raw):
@@ -1388,7 +1572,11 @@ def verify_readback(
     if rt_orphaned_units > exp_orphaned_units:
         issues.append("orphaned_unit")
 
-    exp_seq = [t for t in exp_raw if not (t.kind == "WORD" and t.value in _GLUE_WORDS)]
+    exp_filtered = [
+        (t, s) for t, s in zip(exp_raw, exp_raw_surf) if not (t.kind == "WORD" and t.value in _GLUE_WORDS)
+    ]
+    exp_seq = [p[0] for p in exp_filtered]
+    exp_surf = [p[1] for p in exp_filtered]
     rt_seq = [t for t in rt_raw if not (t.kind == "WORD" and t.value in _GLUE_WORDS)]
 
     matcher = difflib.SequenceMatcher(None, exp_seq, rt_seq, autojunk=False)
@@ -1403,7 +1591,16 @@ def verify_readback(
                 issues.append(f"inserted:{t.kind}:{t.value}")
         elif tag == "replace":
             exp_slice = exp_seq[i1:i2]
+            exp_surf_slice = exp_surf[i1:i2]
             rt_slice = rt_seq[j1:j2]
+            if all(t.kind == "DRUG" for t in exp_slice) and _match_drug_slice_to_rt(
+                exp_slice,
+                exp_surf_slice,
+                rt_slice,
+                kg,
+                preceded_by_drug=(i1 > 0 and exp_seq[i1 - 1].kind == "DRUG"),
+            ):
+                continue
             if len(exp_slice) == 1 and len(rt_slice) == 1:
                 t1, t2 = exp_slice[0], rt_slice[0]
                 if t1.kind == "WORD" and t2.kind == "WORD":
@@ -1488,6 +1685,78 @@ def _phrase_present(phrase: str, low: str, words_set: set) -> bool:
     if " " not in phrase and "-" not in phrase:
         return phrase in words_set
     return bool(re.search(rf"\b{re.escape(phrase)}\b", low))
+
+
+def _single_drug_critical_present(
+    canon_d: str,
+    exp_rel: Optional[str],
+    t_str: str,
+    *,
+    expected_canons: Set[str],
+    rt_drugs: Sequence[Tuple[str, Optional[str]]],
+    rt_drug_canons: Set[str],
+    low: str,
+    words_set: set,
+    joined_candidates: List[str],
+    candidate_pkeys: set,
+    lexicon: dict,
+    kg: Optional[PharmacyKG],
+) -> bool:
+    """Verify a single DRUG token in roundtrip text with strict LASA hard-reject & margin."""
+    lasa_twins = (
+        {e.other.lower() for e in kg.get_lasa_neighbors(t_str) if e.other}
+        if kg is not None
+        else set()
+    )
+    lasa_twin_canons = set()
+    for tw in lasa_twins:
+        c_tw = kg.canonicalize(tw) if kg is not None else None
+        lasa_twin_canons.add(c_tw or tw)
+
+    # Reject if an unexpected LASA twin appears while expected drug is missing OR paired as correction
+    unexpected_twins = (lasa_twin_canons & rt_drug_canons) - expected_canons - {canon_d}
+    if unexpected_twins:
+        return False
+
+    matching_drugs = [d for d in rt_drugs if d[0] == canon_d]
+    if matching_drugs:
+        if exp_rel is None:
+            return any(d[1] is None for d in matching_drugs)
+        return any(d[1] == exp_rel for d in matching_drugs)
+
+    # If LASA drug not matched cleanly in rt_drugs, enforce LASA hard-reject + strict margin
+    full_clean = re.sub(r"[^a-z]", "", t_str)
+    full_phonetic = lexicon.get(canon_d) or lexicon.get(t_str)
+    full_phonetic_clean = re.sub(r"[^a-z]", "", full_phonetic.lower()) if full_phonetic else ""
+    if lasa_twins:
+        if any(_phrase_present(tw, low, words_set) for tw in lasa_twins if tw not in expected_canons):
+            return False
+        twin_cleans = [re.sub(r"[^a-z]", "", tw) for tw in lasa_twins if re.sub(r"[^a-z]", "", tw)]
+        for cand in joined_candidates:
+            t_score = difflib.SequenceMatcher(None, cand, full_clean).ratio()
+            if t_score >= 0.85:
+                max_twin = max(
+                    (difflib.SequenceMatcher(None, cand, tc).ratio() for tc in twin_cleans),
+                    default=0.0,
+                )
+                if t_score > max_twin + 0.05:
+                    return True
+        return False
+
+    # Non-LASA drug fuzzy/phonetic tolerance
+    full_targets = [full_clean] if full_clean else []
+    if full_phonetic_clean:
+        full_targets.append(full_phonetic_clean)
+    if full_targets and _matches_fuzzy_or_phonetic(full_targets, joined_candidates, candidate_pkeys):
+        return True
+    if "-" in t_str:
+        hyphen_parts = [re.sub(r"[^a-z]", "", p) for p in re.split(r"-+", t_str) if re.sub(r"[^a-z]", "", p)]
+        if hyphen_parts and all(
+            _matches_fuzzy_or_phonetic([part], joined_candidates, candidate_pkeys)
+            for part in hyphen_parts
+        ):
+            return True
+    return False
 
 
 def check_critical_tokens(
@@ -1577,75 +1846,42 @@ def check_critical_tokens(
                 continue
             if st.kind == "DRUG":
                 canon_d, exp_rel = st.value
-                lasa_twins = (
-                    {e.other.lower() for e in kg.get_lasa_neighbors(t) if e.other}
-                    if kg is not None
-                    else set()
+                if not _single_drug_critical_present(
+                    canon_d,
+                    exp_rel,
+                    t,
+                    expected_canons=expected_canons,
+                    rt_drugs=rt_drugs,
+                    rt_drug_canons=rt_drug_canons,
+                    low=low,
+                    words_set=words_set,
+                    joined_candidates=joined_candidates,
+                    candidate_pkeys=candidate_pkeys,
+                    lexicon=lexicon,
+                    kg=kg,
+                ):
+                    missing.append(tok)
+                continue
+
+        # Multi-token DRUG combination (e.g. "losartan-hydrochlorothiazide" -> [DRUG("losartan"), DRUG("hydrochlorothiazide")])
+        if len(tok_stream) >= 2 and all(st.kind == "DRUG" for st in tok_stream):
+            if all(
+                _single_drug_critical_present(
+                    st.value[0],
+                    st.value[1],
+                    st.value[0],
+                    expected_canons=expected_canons,
+                    rt_drugs=rt_drugs,
+                    rt_drug_canons=rt_drug_canons,
+                    low=low,
+                    words_set=words_set,
+                    joined_candidates=joined_candidates,
+                    candidate_pkeys=candidate_pkeys,
+                    lexicon=lexicon,
+                    kg=kg,
                 )
-                lasa_twin_canons = set()
-                for tw in lasa_twins:
-                    c_tw = kg.canonicalize(tw) if kg is not None else None
-                    lasa_twin_canons.add(c_tw or tw)
-
-                # Reject if an unexpected LASA twin appears while expected drug is missing OR paired as correction
-                unexpected_twins = (lasa_twin_canons & rt_drug_canons) - expected_canons - {canon_d}
-                if unexpected_twins:
-                    missing.append(tok)
-                    continue
-
-                matching_drugs = [d for d in rt_drugs if d[0] == canon_d]
-                if matching_drugs:
-                    # Reject unexpected release modifier (e.g. "oxycodone ER" when expecting "oxycodone")
-                    if exp_rel is None:
-                        if any(d[1] is None for d in matching_drugs):
-                            continue
-                        missing.append(tok)
-                        continue
-                    else:
-                        if any(d[1] == exp_rel for d in matching_drugs):
-                            continue
-                        missing.append(tok)
-                        continue
-
-                # If LASA drug not matched cleanly in rt_drugs, enforce LASA hard-reject + strict margin
-                full_clean = re.sub(r"[^a-z]", "", t)
-                full_phonetic = lexicon.get(canon_d) or lexicon.get(t)
-                full_phonetic_clean = re.sub(r"[^a-z]", "", full_phonetic.lower()) if full_phonetic else ""
-                if lasa_twins:
-                    if any(_phrase_present(tw, low, words_set) for tw in lasa_twins if tw not in expected_canons):
-                        missing.append(tok)
-                        continue
-                    twin_cleans = [re.sub(r"[^a-z]", "", tw) for tw in lasa_twins if re.sub(r"[^a-z]", "", tw)]
-                    margin_ok = False
-                    for cand in joined_candidates:
-                        t_score = difflib.SequenceMatcher(None, cand, full_clean).ratio()
-                        if t_score >= 0.85:
-                            max_twin = max(
-                                (difflib.SequenceMatcher(None, cand, tc).ratio() for tc in twin_cleans),
-                                default=0.0,
-                            )
-                            if t_score > max_twin + 0.05:
-                                margin_ok = True
-                                break
-                    if margin_ok:
-                        continue
-                    missing.append(tok)
-                    continue
-
-                # Non-LASA drug fuzzy/phonetic tolerance
-                full_targets = [full_clean] if full_clean else []
-                if full_phonetic_clean:
-                    full_targets.append(full_phonetic_clean)
-                if full_targets and _matches_fuzzy_or_phonetic(full_targets, joined_candidates, candidate_pkeys):
-                    continue
-                if "-" in t:
-                    hyphen_parts = [re.sub(r"[^a-z]", "", p) for p in re.split(r"-+", t) if re.sub(r"[^a-z]", "", p)]
-                    if hyphen_parts and all(
-                        _matches_fuzzy_or_phonetic([part], joined_candidates, candidate_pkeys)
-                        for part in hyphen_parts
-                    ):
-                        continue
-                missing.append(tok)
+                for st in tok_stream
+            ):
                 continue
 
         # Multi-token critical token (e.g. "no known drug allergies", "double dose", "875 mg/125 mg" already RATIO)
@@ -1875,7 +2111,7 @@ class GradiumBridge:
             cache_path = self.cache_dir / f"tts_{cache_key}.wav"
             if cache_path.exists():
                 self.last_tts_cache_hit = True
-                return cache_path.read_bytes(), 0.0
+                return _patch_wav_header(cache_path.read_bytes()), 0.0
 
         self.last_tts_cache_hit = False
         self._reserve_budget(tts_calls=1, tts_chars=len(text))
@@ -1899,9 +2135,10 @@ class GradiumBridge:
         resp.raise_for_status()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         self.last_session_id = resp.headers.get("X-Gradium-Session-Id")
+        wav_bytes = _patch_wav_header(resp.content)
         if cache_path is not None:
-            _atomic_write_bytes(cache_path, resp.content)
-        return resp.content, elapsed_ms
+            _atomic_write_bytes(cache_path, wav_bytes)
+        return wav_bytes, elapsed_ms
 
     async def _stt_async(
         self,
@@ -2197,11 +2434,24 @@ class GradiumBridge:
     ) -> List[str]:
         candidates: List[str] = []
         seen: Set[str] = set()
+
+        def _add_drug_or_parts(raw_drug: str) -> None:
+            d_low = (raw_drug or "").lower().strip()
+            if not d_low or re.search(r"\d", d_low):
+                return
+            if d_low in self.normalizer.phonetic_lexicon:
+                if d_low not in seen:
+                    seen.add(d_low)
+                    candidates.append(d_low)
+                return
+            if "-" in d_low:
+                for part in d_low.split("-"):
+                    if part and part in self.normalizer.phonetic_lexicon and part not in seen:
+                        seen.add(part)
+                        candidates.append(part)
+
         for m in crit_missing:
-            m_low = m.lower().strip()
-            if not re.search(r"\d", m_low) and m_low in self.normalizer.phonetic_lexicon and m_low not in seen:
-                seen.add(m_low)
-                candidates.append(m)
+            _add_drug_or_parts(m)
         if not candidates:
             exp_drugs = {
                 st.value[0]
@@ -2214,9 +2464,7 @@ class GradiumBridge:
                 if st.kind == "DRUG"
             }
             for d in sorted(exp_drugs - rt_drugs):
-                if d in self.normalizer.phonetic_lexicon and d not in seen:
-                    seen.add(d)
-                    candidates.append(d)
+                _add_drug_or_parts(d)
         return candidates
 
     def speak_and_verify(

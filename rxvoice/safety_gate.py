@@ -848,6 +848,128 @@ def _build_rx_product_spec(kg: PharmacyKG, rx: dict):
     return spec
 
 
+def _find_profile_rx_for_drug(
+    kg: PharmacyKG,
+    prescriptions: List[dict],
+    drug_name: str,
+) -> Optional[dict]:
+    """Find best matching profile Rx for a drug (preferring active, else first)."""
+    canon = kg.canonicalize(drug_name) or drug_name.lower().strip()
+    matches = [
+        rx
+        for rx in prescriptions
+        if (kg.canonicalize(rx["drug_name"]) or rx["drug_name"].lower().strip()) == canon
+    ]
+    if not matches:
+        return None
+    return next((r for r in matches if r.get("status") == "active"), matches[0])
+
+
+def _evaluate_allergy_veto(
+    *,
+    kg: PharmacyKG,
+    ctx: PatientContext,
+    intent: str,
+    candidate_drugs: List[str],
+    matched_rx: Optional[dict] = None,
+    allow_unprofiled_profile_check: bool = False,
+) -> Optional[Tuple[SafetyDecision, str]]:
+    """Run Conservation-of-Semantics Gate 4a allergy check across candidate drugs."""
+    seen: Set[str] = set()
+    for cand in candidate_drugs:
+        if not cand or not cand.strip():
+            continue
+        canon = kg.canonicalize(cand) or cand.lower().strip()
+        if canon in seen:
+            continue
+        seen.add(canon)
+
+        rx_for_drug = matched_rx
+        if rx_for_drug is None or (
+            (kg.canonicalize(rx_for_drug["drug_name"]) or rx_for_drug["drug_name"].lower().strip()) != canon
+        ):
+            rx_for_drug = _find_profile_rx_for_drug(kg, ctx.prescriptions, cand)
+
+        drug_label = rx_for_drug["drug_name"] if rx_for_drug is not None else canon
+        strength = rx_for_drug.get("strength", "") if rx_for_drug is not None else ""
+        rx_code = rx_for_drug.get("rx_id") if rx_for_drug is not None else None
+        drug_desc = f"{drug_label} {strength}".strip()
+
+        allergy_res = kg.evaluate_allergy_profile(ctx.allergies, drug_label)
+        if allergy_res.status == "conflict" and allergy_res.conflict is not None:
+            matched_allergy = allergy_res.conflict.allergen_input.lower()
+            if intent == "status" and rx_for_drug is not None:
+                rem = rx_for_drug["refills_remaining"]
+                return (
+                    SafetyDecision(
+                        action="status_info",
+                        rx_id=rx_code,
+                        drug_name=drug_label,
+                        response_text=(
+                            f"Prescription {rx_code} for {drug_desc} is {rx_for_drug['status']} "
+                            f"with {rem} {_refill_word(rem)} remaining. "
+                            f"Safety alert: your profile lists a {matched_allergy} allergy that conflicts with {drug_label}. "
+                            "Please speak with your pharmacist."
+                        ),
+                        critical_tokens=[t for t in (rx_code, drug_label, strength, str(rem), matched_allergy) if t],
+                    ),
+                    drug_label,
+                )
+            allergy_tail = (
+                "Do not take this medication. Please speak with your pharmacist."
+                if intent in ("dosage_info", "interaction_query")
+                else "I cannot process this refill. Please speak with your pharmacist."
+            )
+            return (
+                SafetyDecision(
+                    action="blocked_allergy",
+                    rx_id=rx_code,
+                    drug_name=drug_label,
+                    response_text=(
+                        f"Safety alert: your profile lists a {matched_allergy} allergy, which conflicts with {drug_desc}. "
+                        f"{allergy_tail}"
+                    ),
+                    critical_tokens=[t for t in (drug_label, strength, matched_allergy) if t],
+                ),
+                drug_label,
+            )
+
+        if allergy_res.status in ("incomplete_profile", "contradictory_profile", "unresolved_allergen"):
+            if rx_for_drug is None and not allow_unprofiled_profile_check:
+                continue
+            if intent == "status" and rx_for_drug is not None:
+                rem = rx_for_drug["refills_remaining"]
+                return (
+                    SafetyDecision(
+                        action="status_info",
+                        rx_id=rx_code,
+                        drug_name=drug_label,
+                        response_text=(
+                            f"Prescription {rx_code} for {drug_desc} is {rx_for_drug['status']} "
+                            f"with {rem} {_refill_word(rem)} remaining. "
+                            "Safety alert: your allergy profile requires pharmacist verification."
+                        ),
+                        critical_tokens=[t for t in (rx_code, drug_label, strength, str(rem)) if t],
+                    ),
+                    drug_label,
+                )
+            return (
+                SafetyDecision(
+                    action="pharmacist_handoff",
+                    rx_id=rx_code,
+                    drug_name=drug_label,
+                    response_text=(
+                        f"Your allergy profile requires verification before I can safely advise on or refill {drug_desc}. "
+                        "I am requesting a pharmacist to review this with you."
+                    ),
+                    critical_tokens=[t for t in (drug_label, strength) if t],
+                    transfer_state="requested",
+                ),
+                drug_label,
+            )
+    return None
+
+
 def _format_sink_failure(
     reason: str,
     commit: dict,
@@ -1899,6 +2021,30 @@ def _process_caller_request_core(
                 )
         matched_rx = rx_by_id
 
+    # Pre-strength Contraindicated Allergy Check (allergy veto always preempts strength clarification)
+    if intent != "status":
+        early_allergy_drugs: List[str] = []
+        if matched_rx is not None:
+            early_allergy_drugs.append(matched_rx["drug_name"])
+        elif not rx_id and best_drug:
+            early_allergy_drugs.append(best_drug)
+        if (matched_rx is not None or not rx_id) and intent in ("dosage_info", "interaction_query"):
+            early_allergy_drugs.extend(resolved_co_drugs)
+        if early_allergy_drugs:
+            early_allergy_hit = _evaluate_allergy_veto(
+                kg=kg,
+                ctx=ctx,
+                intent=intent,
+                candidate_drugs=early_allergy_drugs,
+                matched_rx=matched_rx,
+                allow_unprofiled_profile_check=(intent in ("dosage_info", "interaction_query")),
+            )
+            if early_allergy_hit is not None:
+                dec, allergy_drug = early_allergy_hit
+                return req, _finalize_session_decision(
+                    session, prev_pending_action, frame, dec, best_drug=allergy_drug
+                )
+
     # 3d. Active-Rx Ranking & Multiple-Strength / Historical Disambiguation (C13 freeze on explicit rx_id!)
     if not matched_rx and not rx_id and best_drug:
         canon_best = kg.canonicalize(best_drug) or best_drug.lower().strip()
@@ -2144,68 +2290,20 @@ def _process_caller_request_core(
     #         Exhaustive Interaction Screener, C10 Schedule, Pro-DUR, M5 SIG
     # -----------------------------------------------------------------------
     # 4a. Conservation-of-Semantics Cross-Intent Allergy Check (C11)
-    allergy_res = kg.evaluate_allergy_profile(ctx.allergies, drug)
-    if allergy_res.status == "conflict" and allergy_res.conflict is not None:
-        matched_allergy = allergy_res.conflict.allergen_input.lower()
-        if intent == "status":
-            rem = matched_rx["refills_remaining"]
-            dec = SafetyDecision(
-                action="status_info",
-                rx_id=rx_code,
-                drug_name=drug,
-                response_text=(
-                    f"Prescription {rx_code} for {drug} {strength} is {matched_rx['status']} "
-                    f"with {rem} {_refill_word(rem)} remaining. "
-                    f"Safety alert: your profile lists a {matched_allergy} allergy that conflicts with {drug}. "
-                    "Please speak with your pharmacist."
-                ),
-                critical_tokens=[rx_code, drug, strength, str(rem), matched_allergy],
-            )
-            return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
-        allergy_tail = (
-            "Do not take this medication. Please speak with your pharmacist."
-            if intent in ("dosage_info", "interaction_query")
-            else "I cannot process this refill. Please speak with your pharmacist."
-        )
-        dec = SafetyDecision(
-            action="blocked_allergy",
-            rx_id=rx_code,
-            drug_name=drug,
-            response_text=(
-                f"Safety alert: your profile lists a {matched_allergy} allergy, which conflicts with {drug} {strength}. "
-                f"{allergy_tail}"
-            ),
-            critical_tokens=[drug, strength, matched_allergy],
-        )
-        return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
-
-    if allergy_res.status in ("incomplete_profile", "contradictory_profile", "unresolved_allergen"):
-        if intent == "status":
-            rem = matched_rx["refills_remaining"]
-            dec = SafetyDecision(
-                action="status_info",
-                rx_id=rx_code,
-                drug_name=drug,
-                response_text=(
-                    f"Prescription {rx_code} for {drug} {strength} is {matched_rx['status']} "
-                    f"with {rem} {_refill_word(rem)} remaining. "
-                    "Safety alert: your allergy profile requires pharmacist verification."
-                ),
-                critical_tokens=[rx_code, drug, strength, str(rem)],
-            )
-            return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
-        dec = SafetyDecision(
-            action="pharmacist_handoff",
-            rx_id=rx_code,
-            drug_name=drug,
-            response_text=(
-                f"Your allergy profile requires verification before I can safely advise on or refill {drug} {strength}. "
-                "I am requesting a pharmacist to review this with you."
-            ),
-            critical_tokens=[drug, strength],
-            transfer_state="requested",
-        )
-        return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
+    gate4a_candidates = [drug] + (
+        resolved_co_drugs if intent in ("dosage_info", "interaction_query") else []
+    )
+    gate4a_hit = _evaluate_allergy_veto(
+        kg=kg,
+        ctx=ctx,
+        intent=intent,
+        candidate_drugs=gate4a_candidates,
+        matched_rx=matched_rx,
+        allow_unprofiled_profile_check=True,
+    )
+    if gate4a_hit is not None:
+        dec, allergy_drug = gate4a_hit
+        return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=allergy_drug)
 
     # Helper for H2 4-Condition Active & Reviewed SIG check
     business_date = store._business_date()

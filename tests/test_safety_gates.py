@@ -797,6 +797,36 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(tel.nlu_source, "deterministic")
         self.assertEqual(tel.nlu_fallback_reason, "rate_limited")
 
+    def test_allergy_veto_preempts_strength_clarification_across_intents(self) -> None:
+        # Exact unseen-turn-02 replay on penicillin-allergic P-102 (RX-5102 is 875 mg/125 mg)
+        _, dec_q = process_caller_request(
+            "can I take Augmentin 875 mg with my hydroxyzine, or is there an issue with my allergy?",
+            "P-102",
+            self.store,
+        )
+        self.assertEqual(dec_q.action, "blocked_allergy")
+        self.assertIn("Do not take this medication", dec_q.response_text)
+        self.assertNotIn("before I process this refill", dec_q.response_text)
+
+        # Contraindicated allergy also preempts strength mismatch on refill intents
+        _, dec_refill = process_caller_request(
+            "Refill my Augmentin 875 mg",
+            "P-102",
+            self.store,
+        )
+        self.assertEqual(dec_refill.action, "blocked_allergy")
+        self.assertIn("cannot process this refill", dec_refill.response_text)
+
+        # Allergy check fires on interaction query even when allergic drug is second or off-profile
+        self._exec_sql(self.store, "DELETE FROM prescriptions WHERE rx_id = 'RX-5102'")
+        _, dec_co = process_caller_request(
+            "Can I take hydroxyzine with Augmentin 875 mg?",
+            "P-102",
+            self.store,
+        )
+        self.assertEqual(dec_co.action, "blocked_allergy")
+        self.assertIn("Do not take this medication", dec_co.response_text)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
