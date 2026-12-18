@@ -29,6 +29,7 @@ import time
 import unittest
 import uuid
 import wave
+from fractions import Fraction
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -36,6 +37,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from rxvoice.eval_harness import (
+    _DEFAULT_AB_PASSAGES,
     EvalCase,
     _EvalWorkspace,
     _extract_passage_critical_tokens,
@@ -818,6 +820,167 @@ class TestEvalAndTelemetryCluster6(unittest.TestCase):
                 kg=self.kg,
             )[0]
         )
+
+    def test_speech_stream_initialisms_titles_phones_temps_and_phonetic_combo_retries(self) -> None:
+        norm = ClinicalNormalizer(kg=self.kg)
+
+        # 1. Positive spaced/dotted/joined clinical & time initialism equivalences
+        for exp, rt in (
+            ("Next I N R check.", "Next INR check."),
+            ("Next I N R check.", "Next i.n.r. check."),
+            ("D E A number FO1234563.", "DEA number FO1234563."),
+            ("D E A number FO1234563.", "d.e.a. number FO1234563."),
+            ("Prescriber M D and M B B S.", "Prescriber MD and MBBS."),
+            ("Prescriber M D and M B B S.", "Prescriber m.d. and m.b.b.s."),
+            ("Take at 8 A M.", "Take at 8 AM."),
+            ("Take at 8 A M.", "Take at 8 a.m."),
+            ("Take at 8 P M.", "Take at 8 p.m."),
+            ("Take at 8:30 A M.", "Take at 8:30 a.m."),
+            ("Avoid NSAIDs.", "Avoid N-SAIDs."),
+            ("Avoid NSAIDs.", "Avoid N S A I D s."),
+            ("Doctor S. Smith.", "Dr. S. Smith."),
+            ("Refill metformin, Doctor Smith prescribed.", "Refill metformin, Dr. Smith prescribed."),
+            ("Call 4 1 5, 5 5 5, 0 1 4 2.", "Call 415.555.0142."),
+            ("Call 1, 4 1 5, 5 5 5, 0 1 4 2.", "Call 1.415.555.0142."),
+            ("Refill R X, 4, 0, 9, 2.", "Refill RX forty ninety two."),
+            ("Refill M E D, 9, 0, 3, 4.", "Refill MED ninety thirty four."),
+            ("Refill R X, 5, 1, 0, 1.", "Refill RX fifty one oh one."),
+            ("Store below 77 degrees Fahrenheit.", "Store below 77°F."),
+            ("Store below 77 degrees F.", "Store below 77°F."),
+            ("Store above 36 degrees Celsius.", "Store above 36°C."),
+            ("Store above 36 degrees C.", "Store above 36 degrees Celsius."),
+        ):
+            ok, issues = verify_readback(exp, rt, kg=self.kg)
+            self.assertTrue(ok, f"Expected readback pass for {exp!r} <-> {rt!r}, got {issues}")
+
+        # Exact token shapes for NSAIDs, dot-phone, pair-word Rx-ID, and temperatures
+        self.assertEqual(canonicalize_speech_stream("N-SAIDs", kg=self.kg), [SpeechToken("ALLERGEN", "nsaid")])
+        self.assertEqual(canonicalize_speech_stream("N S A I D s", kg=self.kg), [SpeechToken("ALLERGEN", "nsaid")])
+        self.assertEqual(canonicalize_speech_stream("415.555.0142", kg=self.kg), [SpeechToken("PHONE", "4155550142")])
+        self.assertEqual(canonicalize_speech_stream("RX forty ninety two", kg=self.kg), [SpeechToken("RX_ID", ("rx", "4092"))])
+        self.assertEqual(canonicalize_speech_stream("MED ninety thirty four", kg=self.kg), [SpeechToken("RX_ID", ("med", "9034"))])
+        self.assertEqual(canonicalize_speech_stream("RX fifty one oh one", kg=self.kg), [SpeechToken("RX_ID", ("rx", "5101"))])
+        self.assertEqual(
+            canonicalize_speech_stream("77°F", kg=self.kg),
+            [
+                SpeechToken("NUMBER", Fraction(77)),
+                SpeechToken("WORD", "degrees"),
+                SpeechToken("WORD", "fahrenheit"),
+            ],
+        )
+        self.assertEqual(
+            canonicalize_speech_stream("36°C", kg=self.kg),
+            [
+                SpeechToken("NUMBER", Fraction(36)),
+                SpeechToken("WORD", "degrees"),
+                SpeechToken("WORD", "celsius"),
+            ],
+        )
+
+        # 2. Context guard: ordinary English phrases must NEVER be mis-collapsed
+        self.assertEqual(
+            canonicalize_speech_stream("I am", kg=self.kg),
+            [SpeechToken("WORD", "i"), SpeechToken("WORD", "am")],
+        )
+        self.assertEqual(
+            canonicalize_speech_stream("a medication in a day", kg=self.kg),
+            [
+                SpeechToken("WORD", "a"),
+                SpeechToken("WORD", "medication"),
+                SpeechToken("WORD", "in"),
+                SpeechToken("WORD", "a"),
+                SpeechToken("WORD", "day"),
+            ],
+        )
+        # "med two hundred fifty milligrams" must NOT turn into MED-250
+        med_prose = canonicalize_speech_stream("Take my med two hundred fifty milligrams", kg=self.kg)
+        self.assertFalse(any(t.kind == "RX_ID" for t in med_prose), f"Unexpected RX_ID in {med_prose}")
+
+        # 3. Phonetic-retry combination drug canonicalization & speak_and_verify() round-trips
+        retry_amox = norm.normalize(
+            "Refilled amoxicillin-clavulanate 875 mg/125 mg.",
+            use_phonetics=True,
+            phonetic_targets=["amoxicillin-clavulanate"],
+        )
+        self.assertTrue(
+            verify_readback(
+                retry_amox,
+                "Refilled amoxicillin clavulanate 875 milligrams and 125 milligrams.",
+                kg=self.kg,
+                critical_tokens=["amoxicillin-clavulanate", "875 mg/125 mg"],
+            )[0]
+        )
+        retry_losartan = norm.normalize(
+            "Refilled losartan-hydrochlorothiazide 50 mg/12.5 mg.",
+            use_phonetics=True,
+            phonetic_targets=["losartan-hydrochlorothiazide"],
+        )
+        self.assertTrue(
+            verify_readback(
+                retry_losartan,
+                "Refilled losartan hydrochlorothiazide 50 milligrams and 12 point 5 milligrams.",
+                kg=self.kg,
+                critical_tokens=["losartan-hydrochlorothiazide", "50 mg/12.5 mg"],
+            )[0]
+        )
+
+        # Full speak_and_verify() phonetic retry on both combo drugs with mocked TTS/STT
+        good_wav = _sine_wav(2.0)
+        for raw_msg, crit_toks, pass1_bad_stt, pass2_good_stt in (
+            (
+                "Refilled amoxicillin-clavulanate 875 mg/125 mg.",
+                ["amoxicillin-clavulanate", "875 mg/125 mg"],
+                "Refilled amoxicillin clavinet 875 milligrams and 125 milligrams.",
+                "Refilled amoxicillin clavulanate 875 milligrams and 125 milligrams.",
+            ),
+            (
+                "Refilled losartan-hydrochlorothiazide 50 mg/12.5 mg.",
+                ["losartan-hydrochlorothiazide", "50 mg/12.5 mg"],
+                "Refilled losartan hydroxyzine 50 milligrams and 12 point 5 milligrams.",
+                "Refilled losartan hydrochlorothiazide 50 milligrams and 12 point 5 milligrams.",
+            ),
+        ):
+            bridge = GradiumBridge(api_key="dummy-key", kg=self.kg)
+            self.addCleanup(bridge.close)
+            stt_iter = iter([pass1_bad_stt, pass2_good_stt])
+            with patch.object(bridge, "tts_wav", return_value=(good_wav, 8.0)), patch.object(
+                bridge, "stt_wav", side_effect=lambda wav, **kw: (next(stt_iter), 5.0)
+            ):
+                res = bridge.speak_and_verify(raw_msg, critical_tokens=crit_toks)
+            self.assertTrue(res.layer4_passed, f"Combo phonetic retry failed for {raw_msg!r}")
+            self.assertTrue(res.retried_with_phonetics)
+            self.assertEqual(res.retry_count, 1)
+
+        # 4. Simulated realistic Gradium STT on all 4 _DEFAULT_AB_PASSAGES
+        sim_stt_by_id = {
+            "rx-ab-01": "Prescription: Amoxicillin clavulanate 875 milligrams and 125 milligrams by mouth twice daily for 7 days.",
+            "rx-ab-02": "Take apixaban 5 milligrams by mouth twice daily, prescription RX forty ninety two.",
+            "rx-ab-03": "Metformin extended release 500 milligrams by mouth every night at bedtime. Next INR check December 12, 2026.",
+            "rx-ab-04": "Levothyroxine 50 micrograms by mouth every morning before meals. Call 415.555.0142.",
+        }
+        bridge_ab = GradiumBridge(api_key="dummy-key", kg=self.kg)
+        self.addCleanup(bridge_ab.close)
+        for passage in _DEFAULT_AB_PASSAGES:
+            pid = passage["id"]
+            tokens = _extract_passage_critical_tokens(passage["text"], norm)
+            spoken_p = norm.normalize(passage["text"])
+            ok_p, issues_p = verify_readback(
+                spoken_p, sim_stt_by_id[pid], kg=self.kg, critical_tokens=tokens
+            )
+            self.assertTrue(ok_p, f"Passage {pid} failed realistic STT readback: {issues_p}")
+
+        # 5. Adversarial negatives (MUST REJECT)
+        self.assertFalse(verify_readback("Store below 77°F.", "Store below 77°C.", kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("Store below 77°C and 25°F.", ["77°F"], kg=self.kg)[0])
+        self.assertFalse(verify_readback("Take 0.5 mg/mL.", "Take 5 mg/mL.", kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("Take 5 milligrams per milliliter.", ["0.5 mg/mL"], kg=self.kg)[0])
+        self.assertFalse(verify_readback("RX forty ninety two.", "RX forty ninety three.", kg=self.kg)[0])
+        self.assertFalse(verify_readback("Refilled hydralazine.", "Refilled hydroxyzine.", kg=self.kg)[0])
+        self.assertFalse(verify_readback("Refilled oxycodone.", "Refilled oxycodone ER.", kg=self.kg)[0])
+        self.assertFalse(verify_readback("Take at 8 A M.", "Take at 8 P M.", kg=self.kg)[0])
+        self.assertFalse(verify_readback("Take at 8 A M.", "Take at 8.", kg=self.kg)[0])
+        self.assertFalse(verify_readback("Do not take ibuprofen.", "Take ibuprofen.", kg=self.kg)[0])
+        self.assertFalse(verify_readback("Take ibuprofen.", "Do not take ibuprofen.", kg=self.kg)[0])
 
 
 if __name__ == "__main__":

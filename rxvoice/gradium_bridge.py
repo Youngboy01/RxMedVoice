@@ -771,13 +771,46 @@ def _get_kg_token_maps(
         if c_key:
             collapsed_to_canon.setdefault(c_key, w_norm)
 
+    phonetic_lexicon = resolved_kg.get_phonetic_lexicon()
     phonetic_to_drug: Dict[str, str] = {}
-    for d, p in resolved_kg.get_phonetic_lexicon().items():
+    for d, p in phonetic_lexicon.items():
         p_norm = re.sub(r"[^a-z0-9]+", " ", p.lower()).strip()
         if p_norm:
             phonetic_to_drug[p_norm] = d
             p_coll = p_norm.replace(" ", "")
             collapsed_to_canon.setdefault(p_coll, d)
+
+    # Also register component-wise surface/phonetic combinations for hyphenated KG combo drugs
+    # (e.g. "amoxicillin clavulanate" partial or full phonetic respellings).
+    for d in resolved_kg.drugs:
+        if "-" not in d:
+            continue
+        parts = [pt for pt in d.split("-") if pt]
+        if len(parts) < 2 or len(parts) > 3:
+            continue
+        part_variants: List[List[str]] = []
+        for pt in parts:
+            pt_surf = re.sub(r"[^a-z0-9]+", " ", pt.lower()).strip()
+            variants = [pt_surf] if pt_surf else []
+            pt_phon = phonetic_lexicon.get(pt)
+            if pt_phon:
+                pt_phon_norm = re.sub(r"[^a-z0-9]+", " ", pt_phon.lower()).strip()
+                if pt_phon_norm and pt_phon_norm not in variants:
+                    variants.append(pt_phon_norm)
+            if not variants:
+                part_variants = []
+                break
+            part_variants.append(variants)
+        if not part_variants:
+            continue
+        combos = [[v] for v in part_variants[0]]
+        for pv in part_variants[1:]:
+            combos = [prev + [nxt] for prev in combos for nxt in pv]
+        for combo in combos:
+            joined = " ".join(combo)
+            if joined not in surface_to_canon:
+                phonetic_to_drug.setdefault(joined, d)
+                collapsed_to_canon.setdefault(joined.replace(" ", ""), d)
 
     allergen_map: Dict[str, str] = {}
     for alias, groups in resolved_kg.allergy_alias_to_groups.items():
@@ -800,7 +833,7 @@ def _get_kg_token_maps(
         phonetic_to_drug,
         warning_set,
         allergen_map,
-        min(max_words, 6),
+        min(max_words, 20),
     )
     with _KG_TOKEN_CACHE_LOCK:
         _KG_TOKEN_MAPS_CACHE[cache_key] = result
@@ -826,11 +859,16 @@ def _has_non_ascii_digit(tok: str) -> bool:
 def _preprocess_speech_text(text: str) -> str:
     """Normalize punctuation, symbols, and English contractions while preserving non-ASCII digits."""
     s = (text or "").strip()
-    s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u2013", "-").replace("\u2014", "-")
+    s = s.replace("\u2019", "'").replace("\u2018", "'").replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
     s = s.replace("\u00b5g", "mcg").replace("\u03bcg", "mcg")
     s = s.replace("\u00bd", " 1/2 ").replace("\u00bc", " 1/4 ").replace("\u00be", " 3/4 ")
     s = s.replace("\u2153", " 1/3 ").replace("\u2154", " 2/3 ")
     s = s.replace("%", " percent ")
+    s = s.replace("\u2109", "°F").replace("\u2103", "°C")
+    s = re.sub(r"(?<=\d)\s*°\s*(?=degrees?\b)", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?<=\d)\s*°\s*F(?![A-Za-z0-9])", " degrees fahrenheit ", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?<=\d)\s*°\s*C(?![A-Za-z0-9])", " degrees celsius ", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?<=\d)\s*°", " degrees ", s)
 
     # Expand contractions into explicit NOT tokens before punctuation stripping
     for pat, repl in (
@@ -852,9 +890,10 @@ def _preprocess_speech_text(text: str) -> str:
     ):
         s = re.sub(pat, repl, s, flags=re.IGNORECASE)
 
-    # Split stuck alpha+digit dose patterns like "5mg", "apixaban5mg", "0.5mg"
+    # Split stuck alpha+digit dose/time patterns like "5mg", "apixaban5mg", "0.5mg", "8am", "8a.m."
     s = re.sub(r"(?<=[A-Za-z])(?=\d)", " ", s)
     s = re.sub(r"(?<=\d)(?=(?:mg|mcg|ug|g|ml|l|iu|meq)\b)", " ", s, flags=re.IGNORECASE)
+    s = re.sub(r"(?<=\d)(?=(?:a\.m\.?|p\.m\.?|am|pm)(?![A-Za-z0-9]))", " ", s, flags=re.IGNORECASE)
     return s
 
 
@@ -990,14 +1029,35 @@ def _parse_number_at(words: Sequence[str], start: int) -> Tuple[Optional[Fractio
     return None, 0
 
 
-def _lex_raw_items(text: str) -> List[Tuple[str, bool]]:
-    """Split preprocessed text into (lowercased_item, was_uppercase) pairs."""
+_DOTTED_INITIALISM_RE = re.compile(
+    r"^(?:[Aa]\.[Mm]|[Pp]\.[Mm]|[Ii]\.[Nn]\.[Rr]|[Dd]\.[Ee]\.[Aa]|[Mm]\.[Dd]|[Mm]\.[Bb]\.[Bb]\.[Ss]|[Nn]\.[Ss]\.[Aa]\.[Ii]\.[Dd]\.?[Ss]?)\.?$"
+)
+_CONTIGUOUS_SPACED_INITIALISMS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("n", "s", "a", "i", "d", "s"), "nsaids"),
+    (("n", "s", "a", "i", "d"), "nsaid"),
+    (("m", "b", "b", "s"), "mbbs"),
+    (("i", "n", "r"), "inr"),
+    (("d", "e", "a"), "dea"),
+    (("m", "d"), "md"),
+)
+_NON_RX_INITIALISMS: FrozenSet[str] = frozenset({
+    "am", "pm", "inr", "dea", "md", "mbbs", "nsaid", "nsaids",
+})
+
+
+def _lex_raw_items_ex(text: str) -> List[Tuple[str, bool, str]]:
+    """Split preprocessed text into (lowercased_item, was_uppercase, raw_surface) tuples."""
     pre = _preprocess_speech_text(text)
     pre = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", pre)
-    raw_items: List[Tuple[str, bool]] = []
+    raw_items: List[Tuple[str, bool, str]] = []
     pattern = re.compile(
         r"\d{4}-\d{1,2}-\d{1,2}"
         r"|\d{1,2}/\d{1,2}/\d{4}"
+        r"|\b(?:1\.)?\d{3}\.\d{3}\.\d{4}\b"
+        r"|(?<![A-Za-z0-9])[Nn]-[Ss][Aa][Ii][Dd][Ss]?(?![A-Za-z0-9])"
+        r"|(?<![A-Za-z0-9])[Nn]\.[Ss]\.[Aa]\.[Ii]\.[Dd]\.?[Ss]?\.?(?![A-Za-z0-9])"
+        r"|(?<![A-Za-z0-9])(?:[Aa]\.[Mm]|[Pp]\.[Mm]|[Ii]\.[Nn]\.[Rr]|[Dd]\.[Ee]\.[Aa]|[Mm]\.[Dd]|[Mm]\.[Bb]\.[Bb]\.[Ss])\.?(?![A-Za-z0-9])"
+        r"|(?<![A-Za-z0-9])[Dd][Rr]\.(?![A-Za-z0-9])"
         r"|[A-Za-z]{2,5}-\d{3,10}"
         r"|\d+(?:\.\d+)?/\d+(?:\.\d+)?"
         r"|\.\d+"
@@ -1008,9 +1068,68 @@ def _lex_raw_items(text: str) -> List[Tuple[str, bool]]:
     )
     for m in pattern.finditer(pre):
         raw_tok = m.group(0)
+        low_tok = raw_tok.lower()
+        if low_tok == "dr.":
+            raw_items.append(("doctor", False, "dr."))
+            continue
+        if re.fullmatch(r"n-saids?", low_tok):
+            raw_items.append((low_tok.replace("-", ""), False, low_tok))
+            continue
+        if _DOTTED_INITIALISM_RE.fullmatch(raw_tok):
+            raw_items.append((low_tok.replace(".", ""), False, low_tok))
+            continue
         is_upper = raw_tok.isalpha() and raw_tok.isupper()
-        raw_items.append((raw_tok.lower(), is_upper))
+        surf = raw_tok if raw_tok in ("AM", "PM") else low_tok
+        raw_items.append((low_tok, is_upper, surf))
     return raw_items
+
+
+def _lex_raw_items(text: str) -> List[Tuple[str, bool]]:
+    """Split preprocessed text into (lowercased_item, was_uppercase) pairs."""
+    return [(it, up) for it, up, _ in _lex_raw_items_ex(text)]
+
+
+def _collapse_spaced_initialisms(
+    raw_items: List[Tuple[str, bool, str]],
+) -> List[Tuple[str, bool, str]]:
+    """Collapse spaced clinical/time initialisms before glue-word filtering with strict context guards."""
+    out: List[Tuple[str, bool, str]] = []
+    k = 0
+    n = len(raw_items)
+    while k < n:
+        matched_seq = False
+        for seq, canon in _CONTIGUOUS_SPACED_INITIALISMS:
+            slen = len(seq)
+            if k + slen <= n and tuple(raw_items[j][0] for j in range(k, k + slen)) == seq:
+                surf = " ".join(raw_items[j][2] for j in range(k, k + slen))
+                out.append((canon, False, surf))
+                k += slen
+                matched_seq = True
+                break
+        if matched_seq:
+            continue
+
+        if k + 1 < n and (raw_items[k][0], raw_items[k + 1][0]) in (("a", "m"), ("p", "m")):
+            both_upper = raw_items[k][1] and raw_items[k + 1][1]
+            prev_it = out[-1][0] if out else ""
+            follows_time_num = bool(
+                prev_it
+                and (
+                    re.fullmatch(r"\d+(?:\.\d+)?", prev_it)
+                    or prev_it in _UNITS_NUM
+                    or prev_it in _TENS_NUM
+                )
+            )
+            if both_upper or follows_time_num:
+                canon_ap = raw_items[k][0] + raw_items[k + 1][0]
+                surf = f"{raw_items[k][2]} {raw_items[k + 1][2]}"
+                out.append((canon_ap, False, surf))
+                k += 2
+                continue
+
+        out.append(raw_items[k])
+        k += 1
+    return out
 
 
 _KNOWN_UNHYPHENATED_RX_PREFIXES: FrozenSet[str] = frozenset({
@@ -1036,9 +1155,10 @@ def _canonicalize_speech_stream_with_surfaces(
     resolved_kg = kg if kg is not None else _get_default_kg()
     brand_specs = resolved_kg.product_spec_index.brand_specs if resolved_kg is not None else {}
 
-    raw_pairs = _lex_raw_items(text)
+    raw_pairs = _collapse_spaced_initialisms(_lex_raw_items_ex(text))
     items = [p[0] for p in raw_pairs]
     uppers = [p[1] for p in raw_pairs]
+    raw_surfs = [p[2] for p in raw_pairs]
     tokens: List[SpeechToken] = []
     surfaces: List[str] = []
     n = len(items)
@@ -1057,29 +1177,61 @@ def _canonicalize_speech_stream_with_surfaces(
                 return _RELEASE_PHRASES[two], 2
         one = items[idx]
         if one in _RELEASE_PHRASES:
+            if one == "dr" and not uppers[idx]:
+                return None, 0
             return _RELEASE_PHRASES[one], 1
         return None, 0
 
-    def _extract_digit_run_for_phone(start: int, *, allow_dash: bool = False) -> Tuple[Optional[str], int]:
-        """Collect single/chunked digit runs separated by spaces/commas(/dash for Rx-IDs)."""
+    def _extract_digit_run_for_phone(
+        start: int,
+        *,
+        allow_dash: bool = False,
+        allow_spoken_pairs: bool = False,
+    ) -> Tuple[Optional[str], int]:
+        """Collect single/chunked digit runs separated by spaces/commas(/dash/pair-words for Rx-IDs)."""
         digits_parts: List[str] = []
         j = start
         last_digit_idx = -1
         while j < n:
             it = items[j]
-            if it == "/" :
+            if it == "/":
                 break
             if it == "," or (allow_dash and it in ("dash", "hyphen")):
                 j += 1
                 continue
             if re.fullmatch(r"\d+", it):
+                if allow_spoken_pairs and j + 1 < n and items[j + 1] in ("hundred", "thousand"):
+                    break
                 digits_parts.append(it)
                 last_digit_idx = j
                 j += 1
             elif it in _SINGLE_DIGIT_WORDS:
+                if allow_spoken_pairs and j + 1 < n and items[j + 1] in ("hundred", "thousand"):
+                    break
                 digits_parts.append(_SINGLE_DIGIT_WORDS[it])
                 last_digit_idx = j
                 j += 1
+            elif allow_spoken_pairs and it in _UNITS_NUM and 10 <= _UNITS_NUM[it] <= 19:
+                if j + 1 < n and items[j + 1] in ("hundred", "thousand"):
+                    break
+                digits_parts.append(str(_UNITS_NUM[it]))
+                last_digit_idx = j
+                j += 1
+            elif allow_spoken_pairs and it in _TENS_NUM:
+                if j + 1 < n and items[j + 1] in ("hundred", "thousand"):
+                    break
+                val = _TENS_NUM[it]
+                if j + 1 < n and items[j + 1] in _UNITS_NUM and 1 <= _UNITS_NUM[items[j + 1]] <= 9:
+                    if j + 2 < n and items[j + 2] in ("hundred", "thousand"):
+                        break
+                    val += _UNITS_NUM[items[j + 1]]
+                    digits_parts.append(str(val))
+                    last_digit_idx = j + 1
+                    j += 2
+                else:
+                    digits_parts.append(str(val))
+                    last_digit_idx = j
+                    j += 1
             else:
                 break
         if last_digit_idx == -1:
@@ -1187,12 +1339,17 @@ def _canonicalize_speech_stream_with_surfaces(
         elif (
             re.fullmatch(r"[a-z]{2,5}", tok)
             and tok not in _RX_DENYLIST
+            and tok not in _NON_RX_INITIALISMS
             and (tok in _KNOWN_UNHYPHENATED_RX_PREFIXES or uppers[i])
         ):
             j = i + 1
             while j < n and items[j] in (",", "dash", "hyphen"):
                 j += 1
-            if j < n and (re.fullmatch(r"\d+", items[j]) or items[j] in _SINGLE_DIGIT_WORDS):
+            if j < n and (
+                re.fullmatch(r"\d+", items[j])
+                or items[j] in _UNITS_NUM
+                or items[j] in _TENS_NUM
+            ):
                 rx_pfx = tok
                 rx_pfx_end = i + 1
         elif len(tok) == 1 and tok.isalpha():
@@ -1209,18 +1366,39 @@ def _canonicalize_speech_stream_with_surfaces(
                     break
             if len(letters) >= 2:
                 cand_pfx = "".join(letters)
-                if cand_pfx not in _RX_DENYLIST:
+                if cand_pfx not in _RX_DENYLIST and cand_pfx not in _NON_RX_INITIALISMS:
                     rx_pfx = cand_pfx
                     rx_pfx_end = j
 
         if rx_pfx is not None:
-            dig_str, dig_cons = _extract_digit_run_for_phone(rx_pfx_end, allow_dash=True)
+            dig_str, dig_cons = _extract_digit_run_for_phone(
+                rx_pfx_end, allow_dash=True, allow_spoken_pairs=True
+            )
             if dig_str is not None and 3 <= len(dig_str) <= 10:
-                _emit(SpeechToken("RX_ID", (rx_pfx, dig_str)), " ".join(items[i : rx_pfx_end + dig_cons]))
-                i = rx_pfx_end + dig_cons
+                nxt_rx_idx = rx_pfx_end + dig_cons
+                nxt_rx = items[nxt_rx_idx] if nxt_rx_idx < n else ""
+                is_non_rx_unit = (
+                    nxt_rx in _CANON_UNIT_MAP
+                    or nxt_rx in (
+                        "tablet", "tablets", "pill", "pills", "capsule", "capsules",
+                        "drop", "drops", "puff", "puffs", "time", "times",
+                        "day", "days", "week", "weeks", "month", "months", "year", "years",
+                        "hundred", "thousand", "percent", "degree", "degrees",
+                    )
+                )
+                if not is_non_rx_unit:
+                    _emit(SpeechToken("RX_ID", (rx_pfx, dig_str)), " ".join(items[i : rx_pfx_end + dig_cons]))
+                    i = rx_pfx_end + dig_cons
+                    continue
+
+        # 3. Emergency 911 / 988 and 7+ digit Phones (including dot-separated 10/11-digit phones)
+        if re.fullmatch(r"(?:1\.)?\d{3}\.\d{3}\.\d{4}", tok):
+            nxt = items[i + 1] if i + 1 < n else ""
+            if nxt not in _CANON_UNIT_MAP and nxt not in ("tablet", "tablets", "pill", "pills", "refill", "refills"):
+                _emit(SpeechToken("PHONE", tok.replace(".", "")), tok)
+                i += 1
                 continue
 
-        # 3. Emergency 911 / 988 and 7+ digit Phones
         if tok in ("911", "988"):
             # Guard against "911 mg" or "911 refills"
             nxt = items[i + 1] if i + 1 < n else ""
@@ -1284,6 +1462,15 @@ def _canonicalize_speech_stream_with_surfaces(
                 continue
 
             _emit(SpeechToken("NUMBER", num_val), " ".join(items[i : j]))
+            if j < n and items[j] in ("degree", "degrees"):
+                _emit(SpeechToken("WORD", "degrees"), items[j])
+                j += 1
+                if j < n and items[j] in ("f", "fahrenheit"):
+                    _emit(SpeechToken("WORD", "fahrenheit"), items[j])
+                    j += 1
+                elif j < n and items[j] in ("c", "celsius", "centigrade"):
+                    _emit(SpeechToken("WORD", "celsius"), items[j])
+                    j += 1
             i = j
             continue
 
@@ -1351,8 +1538,12 @@ def _canonicalize_speech_stream_with_surfaces(
         if tok == "/":
             i += 1
             continue
+        if tok == "dr":
+            _emit(SpeechToken("WORD", "doctor"), raw_surfs[i])
+            i += 1
+            continue
         norm_w = _US_UK_WORD_MAP.get(tok, tok)
-        _emit(SpeechToken("WORD", norm_w), tok)
+        _emit(SpeechToken("WORD", norm_w), raw_surfs[i])
         i += 1
 
     return tokens, surfaces
@@ -1540,6 +1731,16 @@ def _match_drug_slice_to_rt(
         return False
 
     # 3. Multiple adjacent DRUG tokens (e.g. ["losartan", "hydrochlorothiazide"] vs ["losartin", "dash", "hydrochlorotheazide"])
+    if (
+        len(exp_slice) >= 2
+        and len(rt_no_dash) == 1
+        and rt_no_dash[0].kind == "DRUG"
+        and "-" in rt_no_dash[0].value[0]
+        and rt_no_dash[0].value[1] is None
+        and all(e.value[1] is None for e in exp_slice)
+        and rt_no_dash[0].value[0].split("-") == [e.value[0] for e in exp_slice]
+    ):
+        return True
     if len(rt_no_dash) == len(exp_slice):
         for idx_k, (e_tok, r_tok) in enumerate(zip(exp_slice, rt_no_dash)):
             if e_tok == r_tok:
@@ -1554,6 +1755,28 @@ def _match_drug_slice_to_rt(
     return False
 
 
+def _filter_glue_tokens(
+    raw_seq: Sequence[SpeechToken], raw_surfs: Sequence[str]
+) -> Tuple[List[SpeechToken], List[str]]:
+    out_toks: List[SpeechToken] = []
+    out_surfs: List[str] = []
+    for idx, (t, s) in enumerate(zip(raw_seq, raw_surfs)):
+        if t.kind == "WORD" and t.value in _GLUE_WORDS:
+            if t.value == "am" and (
+                (idx > 0 and raw_seq[idx - 1].kind == "NUMBER")
+                or (
+                    s in ("a m", "a.m.", "a.m", "AM")
+                    and not (idx > 0 and raw_seq[idx - 1] == SpeechToken("WORD", "i"))
+                )
+            ):
+                out_toks.append(t)
+                out_surfs.append(s)
+            continue
+        out_toks.append(t)
+        out_surfs.append(s)
+    return out_toks, out_surfs
+
+
 def verify_readback(
     expected_spoken: str,
     roundtrip_text: str,
@@ -1562,7 +1785,7 @@ def verify_readback(
 ) -> Tuple[bool, List[str]]:
     """Verify full clinical readback fidelity via single-stream ordered alignment + critical tokens (C15)."""
     exp_raw, exp_raw_surf = _canonicalize_speech_stream_with_surfaces(expected_spoken, kg=kg)
-    rt_raw, _ = _canonicalize_speech_stream_with_surfaces(roundtrip_text, kg=kg)
+    rt_raw, rt_raw_surf = _canonicalize_speech_stream_with_surfaces(roundtrip_text, kg=kg)
 
     issues: List[str] = []
     if any(t.kind in ("INVALID_DATE", "INVALID_NUM") for t in rt_raw):
@@ -1572,12 +1795,8 @@ def verify_readback(
     if rt_orphaned_units > exp_orphaned_units:
         issues.append("orphaned_unit")
 
-    exp_filtered = [
-        (t, s) for t, s in zip(exp_raw, exp_raw_surf) if not (t.kind == "WORD" and t.value in _GLUE_WORDS)
-    ]
-    exp_seq = [p[0] for p in exp_filtered]
-    exp_surf = [p[1] for p in exp_filtered]
-    rt_seq = [t for t in rt_raw if not (t.kind == "WORD" and t.value in _GLUE_WORDS)]
+    exp_seq, exp_surf = _filter_glue_tokens(exp_raw, exp_raw_surf)
+    rt_seq, _ = _filter_glue_tokens(rt_raw, rt_raw_surf)
 
     matcher = difflib.SequenceMatcher(None, exp_seq, rt_seq, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
@@ -1883,6 +2102,22 @@ def check_critical_tokens(
                 for st in tok_stream
             ):
                 continue
+
+        # Contiguous temperature phrase (e.g. "77°F" -> [NUMBER(77), WORD("degrees"), WORD("fahrenheit")])
+        if (
+            len(tok_stream) == 3
+            and tok_stream[0].kind == "NUMBER"
+            and tok_stream[1] == SpeechToken("WORD", "degrees")
+            and tok_stream[2].kind == "WORD"
+            and tok_stream[2].value in ("fahrenheit", "celsius")
+        ):
+            if any(
+                rt_stream[idx_r : idx_r + 3] == tok_stream
+                for idx_r in range(max(0, len(rt_stream) - 2))
+            ):
+                continue
+            missing.append(tok)
+            continue
 
         # Multi-token critical token (e.g. "no known drug allergies", "double dose", "875 mg/125 mg" already RATIO)
         if all(st in rt_stream for st in tok_stream):
@@ -2616,9 +2851,17 @@ class GradiumBridge:
             retry_audio_ok, _ = _check_pcm_integrity(retry_wav, retry_spoken)
             retry_rt_text, _ = self.stt_wav(retry_wav, keywords=verify_keywords)
             crit_retry_ok, missing_retry = check_critical_tokens(retry_rt_text, tokens, kg=self.kg)
+            # Phonetic respelling changes TTS pronunciation hints, not semantic meaning, so verify
+            # against canonical Pass-1 spoken text first (accepting retry_spoken parity on custom lexicons).
             rb_retry_ok, rb_issues_retry = verify_readback(
-                retry_spoken, retry_rt_text, kg=self.kg, critical_tokens=tokens
+                spoken, retry_rt_text, kg=self.kg, critical_tokens=tokens
             )
+            if not rb_retry_ok and retry_spoken != spoken:
+                rb_alt_ok, rb_alt_issues = verify_readback(
+                    retry_spoken, retry_rt_text, kg=self.kg, critical_tokens=tokens
+                )
+                if rb_alt_ok or len(rb_alt_issues) < len(rb_issues_retry):
+                    rb_retry_ok, rb_issues_retry = rb_alt_ok, rb_alt_issues
             passed_retry = crit_retry_ok and rb_retry_ok and retry_audio_ok
 
             pass1_score = (len(missing), len(rb_issues))
