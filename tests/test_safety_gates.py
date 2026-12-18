@@ -298,10 +298,10 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
             VALUES
-                ('RX-4090', 'P-101', 'apixaban', '2.5 mg', 'Take 1 tablet PO BID', 0, 'expired', date('now', '-90 days'), 30),
-                ('RX-4092', 'P-101', 'apixaban', '5 mg', 'Take 1 tablet PO BID', 2, 'active', date('now', '-28 days'), 30)
+                ('RX-4090', 'P-101', 'apixaban', '2.5 mg', 'Take 1 tablet PO BID', 0, 'expired', date('now', '-90 days'), 30, 1),
+                ('RX-4092', 'P-101', 'apixaban', '5 mg', 'Take 1 tablet PO BID', 2, 'active', date('now', '-28 days'), 30, 1)
             """,
         )
         _, dec_active = process_caller_request("Refill my apixaban", "P-101", self.store)
@@ -351,8 +351,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
-            VALUES ('RX-9001', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q6h PRN', 1, 'active', date('now', '-28 days'), 30)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
+            VALUES ('RX-9001', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q6h PRN', 1, 'active', date('now', '-28 days'), 30, 1)
             """,
         )
         _, dec = process_caller_request("Refill my oxycodone 5 mg", "P-101", self.store)
@@ -364,10 +364,10 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
             VALUES
-                ('RX-9101', 'P-103', 'warfarin', '5 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30),
-                ('RX-9102', 'P-103', 'metronidazole', '500 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30)
+                ('RX-9101', 'P-103', 'warfarin', '5 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1),
+                ('RX-9102', 'P-103', 'metronidazole', '500 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30, 1)
             """,
         )
         _, dec = process_caller_request("Please refill my warfarin", "P-103", self.store)
@@ -431,8 +431,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
-            VALUES ('RX-9201', 'P-101', 'alprazolam', '0.5 mg', 'Take 1 tablet PO PRN', 2, 'active', date('now', '-26 days'), 30)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
+            VALUES ('RX-9201', 'P-101', 'alprazolam', '0.5 mg', 'Take 1 tablet PO PRN', 2, 'active', date('now', '-26 days'), 30, 1)
             """,
         )
         _, dec_c4_26 = process_caller_request("Refill my alprazolam", "P-101", self.store)
@@ -515,8 +515,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # 2. Gate 3 refresh_patient runs BEFORE layman/term resolution so newly added DB Rx is visible
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-9901', 'P-101', 'levothyroxine', '50 mcg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-9901', 'P-101', 'levothyroxine', '50 mcg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, d_layman = process_caller_request(
             "Check the status of my thyroid medicine", "P-101", self.store
@@ -609,8 +609,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # Patient with IR oxycodone asking about oxycontin must hit lasa_disambiguate (never IR dosing!)
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-8801', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q4-6h PRN', 1, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-8801', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q4-6h PRN', 1, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, dec = process_caller_request(
             "How should I take my oxycontin?", "P-101", self.store
@@ -641,8 +641,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # Gate 3f: OOV brand LASA twin ("paxil" <-> "plavix" -> "clopidogrel") triggers lasa_disambiguate
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-8802', 'P-101', 'clopidogrel', '75 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-8802', 'P-101', 'clopidogrel', '75 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, dec_paxil = process_caller_request("Refill my paxil", "P-101", self.store)
         self.assertEqual(dec_paxil.action, "lasa_disambiguate")
@@ -766,8 +766,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # 1. Combination drug ("875 mg/125 mg"): mismatched 2nd component -> clarify_strength
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-8803', 'P-101', 'amoxicillin-clavulanate', '875 mg/125 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-8803', 'P-101', 'amoxicillin-clavulanate', '875 mg/125 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, d_bad_combo = process_caller_request(
             "Refill my amoxicillin-clavulanate 875 mg/250 mg", "P-101", self.store

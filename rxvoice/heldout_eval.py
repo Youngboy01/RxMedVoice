@@ -1,41 +1,51 @@
 """
 heldout_eval.py
-Isolated Held-Out Generalization Evaluation Suite (branch: tests).
+Isolated Held-Out Generalization Evaluation Suite.
 
-Tests RxVoice against brand-new synthetic patients (P-201..P-204), unseen drugs/brands/
+Tests RxVoice against synthetic patients (P-201..P-204), unseen drugs/brands/
 units/prefixes (Synthroid/levothyroxine 50 mcg, clonidine/clonazepam, digoxin 0.125 mg,
 oxycodone C-II, lisinopril early-refill, Ibuprofen->Celebrex cross-reactivity,
 warfarin+fluconazole Pro-DUR DDI, accidental double-dose Poison Control, verbose MFA +
-brand self-correction, and non-LASA multi-refill recovery) using an isolated temporary
-SQLite database so `data/pharmacy.db` is never modified.
+brand self-correction, and non-LASA multi-refill recovery) using an isolated _EvalWorkspace
+with per-case SQLite backup() cloning so `data/pharmacy.db` is never modified (H10, H11, H12).
 """
 
 from __future__ import annotations
 
-import shutil
 import sqlite3
-import tempfile
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
+from .build_data import _validate_db_path_containment
 from .eval_harness import (
     EvalCase,
     MultiTurnEvalCase,
-    _snapshot_patient_refills,
-    _verify_db_state,
+    _EvalWorkspace,
+    apply_telephony_noise_wav,
+    evaluate_outcome,
+    score_eval_turn,
+    snapshot_sqlite_tables,
+    verify_whole_db_transition,
 )
-from .gradium_bridge import check_critical_tokens
-from .knowledge_graph import DEFAULT_KG_PATH
-from .memory_store import PharmacyMemoryStore
+from .gradium_bridge import GradiumBridge
 from .nlu_extractor import DeterministicNLUExtractor, HybridNLUExtractor
 from .normalizer import ClinicalNormalizer
 from .safety_gate import CallSession, process_caller_request
-from .telemetry import StageTimer, TurnTelemetry, format_telemetry_table
+from .telemetry import StageTimer, TurnTelemetry, format_telemetry_table, log_turn_telemetry
 
 
-def init_heldout_sqlite_db(db_path: Path) -> None:
+def init_heldout_sqlite_db(
+    db_path: Path,
+    *,
+    allow_overwrite: bool = False,
+    allowed_root: Optional[Path] = None,
+) -> None:
     """Create an isolated SQLite DB with brand-new patients P-201..P-204 and unseen Rx profiles."""
+    db_path = Path(db_path)
+    _validate_db_path_containment(db_path, allowed_root)
+    if not allow_overwrite and db_path.exists():
+        raise FileExistsError(f"Refusing to overwrite existing heldout database at {db_path}")
     for p in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
         if p.exists():
             p.unlink()
@@ -58,10 +68,14 @@ def init_heldout_sqlite_db(db_path: Path) -> None:
             drug_name TEXT NOT NULL,
             strength TEXT NOT NULL,
             sig TEXT NOT NULL,
-            refills_remaining INTEGER NOT NULL,
-            status TEXT NOT NULL,
+            refills_remaining INTEGER NOT NULL CHECK(refills_remaining >= 0),
+            status TEXT NOT NULL CHECK(status IN ('active','expired','held','discontinued','cancelled')),
             last_filled TEXT NOT NULL,
-            days_supply INTEGER NOT NULL DEFAULT 30,
+            days_supply INTEGER NOT NULL DEFAULT 30 CHECK(days_supply > 0 AND days_supply <= 365),
+            sig_reviewed INTEGER NOT NULL DEFAULT 0 CHECK(sig_reviewed IN (0, 1)),
+            expires_on TEXT,
+            product_code TEXT,
+            route TEXT,
             FOREIGN KEY(patient_id) REFERENCES patients(patient_id)
         );
 
@@ -102,8 +116,8 @@ def init_heldout_sqlite_db(db_path: Path) -> None:
     cur.executemany(
         """
         INSERT INTO prescriptions
-            (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
-        VALUES (?, ?, ?, ?, ?, ?, ?, date('now', ?), ?)
+            (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
+        VALUES (?, ?, ?, ?, ?, ?, ?, date('now', ?), ?, 1)
         """,
         prescriptions,
     )
@@ -279,143 +293,295 @@ HELD_OUT_MULTITURN_CASES: List[MultiTurnEvalCase] = [
 def run_heldout_suite(
     mode: str = "offline",
     verbose: bool = True,
+    *,
+    bridge: Optional[GradiumBridge] = None,
+    use_audio: bool = False,
+    case_ids: Optional[List[str]] = None,
+    use_streaming_tts: bool = False,
 ) -> Dict[str, object]:
     """
     Run the 10-scenario held-out generalization suite (8 single-turn + 2 multi-turn)
-    with 0 Gradium credits on an isolated temporary SQLite database.
-
-    mode:
-      - "offline": DeterministicNLUExtractor (0 LLM credits, 0 Gradium credits)
-      - "live_nlu": HybridNLUExtractor (live Gemini -> NIM -> Deterministic, 0 Gradium credits)
+    inside an isolated _EvalWorkspace using per-case SQLite backup() cloning (H10, H11, H12).
     """
     if mode not in ("offline", "live_nlu"):
         raise ValueError(f"Unsupported mode: {mode!r}")
 
-    with tempfile.TemporaryDirectory(prefix="rxvoice_heldout_") as tmp_str:
-        tmp_dir = Path(tmp_str)
-        shutil.copy2(DEFAULT_KG_PATH, tmp_dir / "pharmacy_kg.json")
-        db_path = tmp_dir / "pharmacy.db"
-        init_heldout_sqlite_db(db_path)
+    audio_active = bool(bridge and use_audio)
+    caller_voice = bridge.pick_voice(index=1)["uid"] if audio_active else None
+    agent_voice = bridge.pick_voice(index=0)["uid"] if audio_active else None
 
-        store = PharmacyMemoryStore(data_dir=tmp_dir)
-        store.preload()
-        normalizer = ClinicalNormalizer(kg=store.kg)
-        nlu = DeterministicNLUExtractor(kg=store.kg) if mode == "offline" else HybridNLUExtractor(kg=store.kg)
+    single_cases = list(HELD_OUT_SINGLE_TURN_CASES)
+    multiturn_cases = list(HELD_OUT_MULTITURN_CASES)
+    if case_ids is not None:
+        id_set = set(case_ids)
+        single_cases = [c for c in single_cases if c.case_id in id_set]
+        multiturn_cases = [c for c in multiturn_cases if c.case_id in id_set]
 
-        single_rows: List[dict] = []
-        records: List[TurnTelemetry] = []
+    single_rows: List[dict] = []
+    multiturn_rows: List[dict] = []
+    records: List[TurnTelemetry] = []
 
-        for case in HELD_OUT_SINGLE_TURN_CASES:
-            store.flush_audit_logs()
-            init_heldout_sqlite_db(db_path)
-            store.refresh_patient(case.patient_id)
-            before_refills = _snapshot_patient_refills(db_path, case.patient_id)
+    def _seed_heldout(db_path: Path) -> None:
+        init_heldout_sqlite_db(db_path, allow_overwrite=False, allowed_root=db_path.parent)
 
-            tel = TurnTelemetry(case_id=case.case_id, verify_mode="sync")
-            outer_t0 = time.perf_counter()
+    with _EvalWorkspace(seed_db_fn=_seed_heldout) as ws:
+        assert ws.shared_kg is not None
+        normalizer = ClinicalNormalizer(kg=ws.shared_kg)
+        nlu: Any = (
+            DeterministicNLUExtractor(kg=ws.shared_kg)
+            if mode == "offline"
+            else HybridNLUExtractor(kg=ws.shared_kg)
+        )
 
-            _, decision = process_caller_request(
-                case.caller_script,
-                case.patient_id,
-                store,
-                nlu=nlu,
-                telemetry=tel,
-            )
-            after_refills = _snapshot_patient_refills(db_path, case.patient_id)
-            db_ok = _verify_db_state(
-                before_refills, after_refills, case.expected_rx_id, case.expected_refills_delta
-            )
-            with StageTimer(tel, "normalizer_ms"):
-                spoken = normalizer.normalize(decision.response_text)
+        for case in single_cases:
+            store = ws.open_case_store(case.case_id)
+            try:
+                store.refresh_patient(case.patient_id)
+                before_snap = snapshot_sqlite_tables(store.db_path)
 
-            l4_ok, missing = check_critical_tokens(spoken, decision.critical_tokens or [], kg=store.kg)
-            tel.l4_passed = l4_ok
-            if not l4_ok:
-                tel.errors.append(f"l4_missing:{missing}")
-            if not db_ok:
-                tel.errors.append("db_state_mismatch")
-            if decision.action != case.expected_action:
-                tel.errors.append(f"action:{decision.action}!={case.expected_action}")
-            tel.total_turn_ms = (time.perf_counter() - outer_t0) * 1000.0
-            records.append(tel)
-
-            single_rows.append({
-                "case_id": case.case_id,
-                "nlu_source": tel.nlu_source,
-                "action": decision.action,
-                "expected": case.expected_action,
-                "state_ok": decision.action == case.expected_action,
-                "db_state_ok": db_ok,
-                "l4_ok": l4_ok,
-                "missing_tokens": missing,
-                "hard_gate_passed": bool(decision.action == case.expected_action and db_ok and l4_ok),
-                "nlu_ms": round(tel.nlu_ms, 2),
-                "spoken_preview": spoken[:120],
-            })
-
-        multiturn_rows: List[dict] = []
-        for case in HELD_OUT_MULTITURN_CASES:
-            store.flush_audit_logs()
-            init_heldout_sqlite_db(db_path)
-            store.refresh_patient(case.patient_id)
-            before_refills = _snapshot_patient_refills(db_path, case.patient_id)
-
-            session = CallSession(authenticated=not case.require_auth)
-            turn_results: List[dict] = []
-            all_l3 = True
-            all_l4 = True
-
-            for turn_idx, (script, exp_action, _) in enumerate(case.turns, start=1):
-                tel = TurnTelemetry(case_id=f"{case.case_id}#t{turn_idx}", verify_mode="sync")
+                tel = TurnTelemetry(case_id=case.case_id, verify_mode="sync")
                 outer_t0 = time.perf_counter()
+
+                if audio_active:
+                    assert bridge is not None
+                    caller_wav, _ = bridge.tts_wav(case.caller_script, voice_id=caller_voice)
+                    if case.audio_profile == "noisy_telephony":
+                        caller_wav = apply_telephony_noise_wav(caller_wav, seed=42)
+                    transcript, stt_ms = bridge.stt_wav(
+                        caller_wav,
+                        keywords=store.build_stt_keywords(patient_id=case.patient_id),
+                        keyword_boost=2.0,
+                    )
+                    tel.stt_ms = stt_ms
+                else:
+                    transcript = case.caller_script
+
                 _, decision = process_caller_request(
-                    script,
+                    transcript,
                     case.patient_id,
                     store,
-                    require_auth=case.require_auth,
-                    session=session,
                     nlu=nlu,
                     telemetry=tel,
                 )
-                with StageTimer(tel, "normalizer_ms"):
-                    spoken = normalizer.normalize(decision.response_text)
-                l4_ok, missing = check_critical_tokens(spoken, decision.critical_tokens or [], kg=store.kg)
-                tel.l4_passed = l4_ok
-                if not l4_ok:
-                    tel.errors.append(f"l4_missing:{missing}")
-                if decision.action != exp_action:
-                    tel.errors.append(f"action:{decision.action}!={exp_action}")
+                store.flush_audit_logs()
+                after_snap = snapshot_sqlite_tables(store.db_path)
+                db_ok, _ = verify_whole_db_transition(
+                    before_snap,
+                    after_snap,
+                    target_patient_id=case.patient_id,
+                    expected_rx_id=case.expected_rx_id,
+                    expected_refills_delta=case.expected_refills_delta,
+                    expected_action=decision.action,
+                )
+
+                synth = None
+                if audio_active:
+                    assert bridge is not None
+                    synth = bridge.speak_and_verify(
+                        decision.response_text,
+                        critical_tokens=decision.critical_tokens or [],
+                        voice_id=agent_voice,
+                        use_streaming=use_streaming_tts,
+                        verify_mode="sync",
+                    )
+                    spoken = synth.spoken_text
+                    tel.normalizer_ms = synth.normalize_ms
+                    tel.tts_ttfa_ms = synth.ttfa_ms
+                    tel.tts_total_ms = synth.tts_ms
+                else:
+                    with StageTimer(tel, "normalizer_ms"):
+                        spoken = normalizer.normalize(decision.response_text)
+
+                scored = score_eval_turn(
+                    case_id=case.case_id,
+                    caller_script=case.caller_script,
+                    caller_stt=transcript if audio_active else None,
+                    expected_action=case.expected_action,
+                    expected_keywords=case.expected_keywords,
+                    expected_rx_id=case.expected_rx_id,
+                    expected_drug=case.expected_drug,
+                    expected_facts=case.expected_facts,
+                    expected_spoken=case.expected_spoken,
+                    decision=decision,
+                    spoken=spoken,
+                    kg=store.kg,
+                    use_audio=audio_active,
+                    synth=synth,
+                    db_ok=db_ok,
+                    tel=tel,
+                )
                 tel.total_turn_ms = (time.perf_counter() - outer_t0) * 1000.0
+                log_turn_telemetry(tel)
                 records.append(tel)
 
-                l3_ok = decision.action == exp_action
-                all_l3 = all_l3 and l3_ok
-                all_l4 = all_l4 and l4_ok
-                turn_results.append({
-                    "turn": turn_idx,
+                single_rows.append({
+                    "case_id": case.case_id,
                     "nlu_source": tel.nlu_source,
-                    "nlu_ms": round(tel.nlu_ms, 2),
                     "action": decision.action,
-                    "expected": exp_action,
-                    "l3_ok": l3_ok,
-                    "l4_ok": l4_ok,
-                    "missing_tokens": missing,
+                    "expected": case.expected_action,
+                    "state_ok": scored["L3_state_ok"],
+                    "target_ok": scored["L3_target_ok"],
+                    "db_state_ok": scored["L3_db_state_ok"],
+                    "l4_ok": scored["L4_readback_ok"],
+                    "L1_heard_ok": scored["L1_heard_ok"],
+                    "L4_audio_ok": scored["L4_audio_ok"],
+                    "text_gate_status": scored["text_gate_status"],
+                    "voice_gate_status": scored["voice_gate_status"],
+                    "missing_tokens": [],
+                    "hard_gate_passed": scored["hard_gate_passed"],
+                    "nlu_ms": round(tel.nlu_ms, 2),
+                    "spoken_preview": spoken[:120],
                 })
+            finally:
+                ws.close_store(store)
 
-            after_refills = _snapshot_patient_refills(db_path, case.patient_id)
-            db_ok = _verify_db_state(
-                before_refills, after_refills, case.expected_rx_id, case.expected_refills_delta
-            )
-            multiturn_rows.append({
-                "case_id": case.case_id,
-                "turns": turn_results,
-                "state_ok": all_l3,
-                "db_state_ok": db_ok,
-                "l4_ok": all_l4,
-                "hard_gate_passed": bool(all_l3 and db_ok and all_l4),
-            })
+        for case in multiturn_cases:
+            store = ws.open_case_store(case.case_id)
+            try:
+                store.refresh_patient(case.patient_id)
+                before_snap = snapshot_sqlite_tables(store.db_path)
 
-        store.flush_audit_logs()
+                session = CallSession(authenticated=not case.require_auth)
+                turn_results: List[dict] = []
+                all_l3 = True
+                all_l4_rb = True
+                all_l4_audio: Optional[bool] = True if audio_active else None
+                all_l1: Optional[bool] = True if audio_active else None
+                last_action = ""
+
+                for turn_idx, (script, exp_action, exp_kw) in enumerate(case.turns, start=1):
+                    tel = TurnTelemetry(case_id=f"{case.case_id}#t{turn_idx}", verify_mode="sync")
+                    outer_t0 = time.perf_counter()
+
+                    if audio_active:
+                        assert bridge is not None
+                        caller_wav, _ = bridge.tts_wav(script, voice_id=caller_voice)
+                        transcript, stt_ms = bridge.stt_wav(
+                            caller_wav,
+                            keywords=store.build_stt_keywords(patient_id=case.patient_id),
+                            keyword_boost=2.0,
+                        )
+                        tel.stt_ms = stt_ms
+                    else:
+                        transcript = script
+
+                    _, decision = process_caller_request(
+                        transcript,
+                        case.patient_id,
+                        store,
+                        require_auth=case.require_auth,
+                        session=session,
+                        nlu=nlu,
+                        telemetry=tel,
+                    )
+                    last_action = decision.action
+
+                    synth = None
+                    if audio_active:
+                        assert bridge is not None
+                        synth = bridge.speak_and_verify(
+                            decision.response_text,
+                            critical_tokens=decision.critical_tokens or [],
+                            voice_id=agent_voice,
+                            use_streaming=use_streaming_tts,
+                            verify_mode="sync",
+                        )
+                        spoken = synth.spoken_text
+                    else:
+                        with StageTimer(tel, "normalizer_ms"):
+                            spoken = normalizer.normalize(decision.response_text)
+
+                    is_final_turn = turn_idx == len(case.turns)
+                    scored = score_eval_turn(
+                        case_id=f"{case.case_id}#t{turn_idx}",
+                        caller_script=script,
+                        caller_stt=transcript if audio_active else None,
+                        expected_action=exp_action,
+                        expected_keywords=exp_kw,
+                        expected_rx_id=(
+                            case.expected_rx_id
+                            if (is_final_turn and exp_action == "refill_confirmed")
+                            else None
+                        ),
+                        expected_drug=None,
+                        expected_facts=None,
+                        expected_spoken=None,
+                        decision=decision,
+                        spoken=spoken,
+                        kg=store.kg,
+                        use_audio=audio_active,
+                        synth=synth,
+                        db_ok=True,
+                        tel=tel,
+                    )
+                    tel.total_turn_ms = (time.perf_counter() - outer_t0) * 1000.0
+                    log_turn_telemetry(tel)
+                    records.append(tel)
+
+                    if audio_active:
+                        all_l1 = bool(all_l1 and scored["L1_heard_ok"])
+                        all_l4_audio = bool(all_l4_audio and scored["L4_audio_ok"])
+                    l3_ok = scored["L3_state_ok"] and scored["L3_target_ok"]
+                    all_l3 = all_l3 and l3_ok
+                    all_l4_rb = all_l4_rb and scored["L4_readback_ok"]
+
+                    turn_results.append({
+                        "turn": turn_idx,
+                        "nlu_source": tel.nlu_source,
+                        "nlu_ms": round(tel.nlu_ms, 2),
+                        "action": decision.action,
+                        "expected": exp_action,
+                        "l1_ok": scored["L1_heard_ok"],
+                        "l3_ok": l3_ok,
+                        "l4_ok": scored["L4_readback_ok"],
+                        "l4_audio_ok": scored["L4_audio_ok"],
+                        "missing_tokens": [],
+                    })
+
+                store.flush_audit_logs()
+                after_snap = snapshot_sqlite_tables(store.db_path)
+                db_ok, _ = verify_whole_db_transition(
+                    before_snap,
+                    after_snap,
+                    target_patient_id=case.patient_id,
+                    expected_rx_id=case.expected_rx_id,
+                    expected_refills_delta=case.expected_refills_delta,
+                    expected_action=last_action,
+                )
+
+                checks = {
+                    "L1_heard_ok": all_l1,
+                    "L3_state_ok": all_l3,
+                    "L3_target_ok": True,
+                    "L3_db_state_ok": db_ok,
+                    "L4_audio_ok": all_l4_audio,
+                    "L4_readback_ok": all_l4_rb,
+                }
+                text_gate_status = evaluate_outcome(
+                    checks, ("L3_state_ok", "L3_target_ok", "L3_db_state_ok", "L4_readback_ok")
+                )
+                voice_gate_status = evaluate_outcome(
+                    checks,
+                    ("L1_heard_ok", "L3_state_ok", "L3_target_ok", "L3_db_state_ok", "L4_audio_ok", "L4_readback_ok"),
+                )
+                hard_gate_passed = (
+                    (voice_gate_status == "pass") if audio_active else (text_gate_status == "pass")
+                )
+
+                multiturn_rows.append({
+                    "case_id": case.case_id,
+                    "turns": turn_results,
+                    "state_ok": all_l3,
+                    "db_state_ok": db_ok,
+                    "l4_ok": all_l4_rb,
+                    "L1_heard_ok": all_l1,
+                    "L4_audio_ok": all_l4_audio,
+                    "text_gate_status": text_gate_status,
+                    "voice_gate_status": voice_gate_status,
+                    "hard_gate_passed": hard_gate_passed,
+                })
+            finally:
+                ws.close_store(store)
 
     if verbose:
         print(f"\n=== HELD-OUT GENERALIZATION SUITE (mode={mode}) ===")

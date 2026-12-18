@@ -33,7 +33,7 @@ class TestRxVoiceCore(unittest.TestCase):
         ]
         for p in cls._data_patches:
             p.start()
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -139,7 +139,7 @@ class TestRxVoiceCore(unittest.TestCase):
         from rxvoice.memory_store import PharmacyMemoryStore
         from rxvoice.safety_gate import process_caller_request
 
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, decision = process_caller_request("I need a refill for my blood thinner please", "P-101", store)
@@ -193,10 +193,10 @@ class TestRxVoiceCore(unittest.TestCase):
         from rxvoice.gradium_bridge import GradiumBridge
 
         with tempfile.TemporaryDirectory() as tmp:
-            bridge = GradiumBridge(api_key="dummy", cache_dir=Path(tmp))
+            bridge = GradiumBridge(api_key="dummy", cache_dir=Path(tmp), enable_disk_cache=True)
             fake_wav = b"RIFF0000WAVEfmt "
-            boost_sig = "boost-123|2.0|apixaban,hydralazine"
-            stt_key = hashlib.sha256(fake_wav + boost_sig.encode("utf-8")).hexdigest()[:16]
+            boost_sig = "|default|en|boost-123|2.0|apixaban,hydralazine"
+            stt_key = hashlib.sha256(fake_wav + boost_sig.encode("utf-8")).hexdigest()[:32]
             (Path(tmp) / f"stt_{stt_key}.txt").write_text("refill apixaban", encoding="utf-8")
 
             text, stt_ms = bridge.stt_wav(
@@ -207,7 +207,7 @@ class TestRxVoiceCore(unittest.TestCase):
             self.assertEqual(text, "refill apixaban")
             self.assertEqual(stt_ms, 0.0)
 
-            tts_key = hashlib.sha256(b"stream|v1|0.0|Hello").hexdigest()[:16]
+            tts_key = hashlib.sha256(b"stream|default|en|v1|0.0|wav|Hello").hexdigest()[:32]
             (Path(tmp) / f"tts_stream_{tts_key}.wav").write_bytes(fake_wav)
             wav_out, ttfa_ms, total_ms = bridge.tts_stream_wav("Hello", voice_id="v1")
             self.assertEqual(wav_out, fake_wav)
@@ -254,7 +254,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertIn("1000 international units", norm.normalize("Vitamin D 1000 IU PO QD"))
 
         # 2. LASA drugs (metronidazole -> metformin twin on P-103)
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, lasa_dec = process_caller_request("Can I refill my metronidazole?", "P-103", store)
@@ -291,7 +291,7 @@ class TestRxVoiceCore(unittest.TestCase):
         from rxvoice.memory_store import PharmacyMemoryStore
         from rxvoice.safety_gate import process_caller_request
 
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         before_refills = next(
@@ -357,7 +357,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(detect_intent("I have no refills left on metformin, can you check?"), "status")
 
         # 7. Contrastive drug negation ("Don't refill hydralazine, refill hydroxyzine")
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, dec1 = process_caller_request("Don't refill hydralazine, refill hydroxyzine 25 milligrams.", "P-102", store)
@@ -366,7 +366,7 @@ class TestRxVoiceCore(unittest.TestCase):
         store.flush_audit_logs()
 
         # 8. Punctuation-tolerant Shriberg self-repair ("Wait, no. Sorry. Hydroxyzine")
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, dec2 = process_caller_request(
@@ -422,7 +422,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertNotIn("BOXED WARNING", cleaned)
 
         # 2. Sulfa antibiotic allergy must NOT false-positive on sulfonylureas or sulfate salts
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         kg = store.kg
@@ -470,7 +470,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(resolve_drugs("Refill a pix a ban please", known)[0], "apixaban")
 
         # 4. Brand-to-generic resolution ("Eliquis" -> "apixaban" on P-101)
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, brand_dec = process_caller_request("Please refill my Eliquis 5mg.", "P-101", store)
@@ -481,15 +481,15 @@ class TestRxVoiceCore(unittest.TestCase):
         # 5. Dynamic Gate 3f POCA LASA tripwire ONLY for out-of-formulary drugs (dopamine vs dobutamine)
         import sqlite3
         self.assertIsNone(store.kg.canonicalize("dopamine"))
-        store.kg._all_known_drugs_cache.append("dopamine")
         conn = sqlite3.connect(store.db_path)
         conn.execute(
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-8888', 'P-103', 'dobutamine', '250 mg', 'IV', 1, 'active', date('now', '-28 days'), 30)"
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-8888', 'P-103', 'dobutamine', '250 mg', 'IV', 1, 'active', date('now', '-28 days'), 30, 1)"
         )
         conn.commit()
         conn.close()
-        _, dyn_lasa = process_caller_request("Please refill my dopamine.", "P-103", store)
+        with patch.object(store.kg, "all_known_drugs", return_value=store.kg.all_known_drugs() + ["dopamine"]):
+            _, dyn_lasa = process_caller_request("Please refill my dopamine.", "P-103", store)
         self.assertEqual(dyn_lasa.action, "lasa_disambiguate")
 
     def test_openfda_medlineplus_cleaning_and_interactions(self):
@@ -565,7 +565,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertTrue(fda_urls and "HUMAN%20PRESCRIPTION%20DRUG" in fda_urls[0] and "sort=effective_time:desc" in fda_urls[0])
 
         # 4. Interaction-aware dosage_info response via PharmacyKG DDI edge
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, dos_dec = process_caller_request("How should I take my apixaban and can I take ibuprofen with it?", "P-101", store)
@@ -588,7 +588,7 @@ class TestRxVoiceCore(unittest.TestCase):
             resolve_drugs,
         )
 
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
 
@@ -625,7 +625,7 @@ class TestRxVoiceCore(unittest.TestCase):
         )
 
         # 5. Brand-aware _filter_negated_drugs, dosage_info negation, and naproxen DDI via PharmacyKG
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, brand_neg = process_caller_request("Don't refill Lipitor, refill Eliquis", "P-101", store)
@@ -653,8 +653,8 @@ class TestRxVoiceCore(unittest.TestCase):
         import sqlite3
         conn = sqlite3.connect(store.db_path)
         conn.execute(
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-7777', 'P-103', 'citalopram', '20 mg', 'PO QD', 1, 'active', date('now', '-28 days'), 30)"
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-7777', 'P-103', 'citalopram', '20 mg', 'PO QD', 1, 'active', date('now', '-28 days'), 30, 1)"
         )
         conn.commit()
         conn.close()
@@ -680,12 +680,15 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertTrue(check_critical_tokens("Amoxicillin clavulanate 875 mg.", ["amoxicillin-clavulanate"])[0])
 
         # 9. speak_and_verify(): targeted phonetic retry, numeric-only pacing retry, and no-downgrade guard
+        import math
+        import struct
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wf:
             wf.setnchannels(1)
             wf.setsampwidth(2)
             wf.setframerate(24000)
-            wf.writeframes(b"\x00\x00" * 12000)
+            samples = [int(6000 * math.sin(2.0 * math.pi * 440.0 * i / 24000.0)) for i in range(12000)]
+            wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
         dummy_wav = buf.getvalue()
 
         bridge = GradiumBridge(api_key="test-key")
@@ -697,7 +700,7 @@ class TestRxVoiceCore(unittest.TestCase):
             return dummy_wav + bytes([len(tts_calls)]), 10.0
 
         # (a) Targeted phonetic retry: only missed drug (apixaban) is respelled, ibuprofen stays natural
-        stt_seq_a = iter(["ibuprofen only", "uh pik suh ban and ibuprofen"])
+        stt_seq_a = iter(["ibuprofen only", "take uh pik suh ban with ibuprofen"])
         with patch.object(bridge, "tts_wav", side_effect=fake_tts), patch.object(
             bridge, "stt_wav", side_effect=lambda wav, **kw: (stt_calls.append(kw.get("keywords")) or next(stt_seq_a), 5.0)
         ):
@@ -707,7 +710,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertIn("uh-pik-suh-ban", res_a.spoken_text)
         self.assertIn("ibuprofen", res_a.spoken_text)
         self.assertNotIn("eye-byoo-pro-fen", res_a.spoken_text)
-        self.assertIn("apixaban", stt_calls[0])
+        self.assertIsNone(stt_calls[0])
 
         # (b) Numeric-only miss: retries with padding_bonus=0.8 and NO phonetic respelling
         tts_calls.clear()
@@ -750,7 +753,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertEqual(kg.get_drug_meta("morphine sulfate").get("dea_schedule"), "C-II")
         self.assertEqual(kg.get_drug_meta("alprazolam").get("dea_schedule"), "C-IV")
         self.assertEqual(kg.get_drug_meta("pregabalin").get("dea_schedule"), "C-V")
-        self.assertIsNone(kg.get_drug_meta("apixaban").get("dea_schedule"))
+        self.assertEqual(kg.get_drug_meta("apixaban").get("dea_schedule"), "UNSCHEDULED")
 
     def test_pharmacy_kg_allergy_cross_reactivity_and_sulfa_safety(self):
         from rxvoice.knowledge_graph import PharmacyKG
@@ -815,7 +818,7 @@ class TestRxVoiceCore(unittest.TestCase):
         self.assertIsNone(kg.check_interaction("Eliquis", "Tylenol"))
 
         # End-to-end dosage_info fail-closed check (never recites unrelated NSAID warning)
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
         _, dec = process_caller_request("Can I take Tylenol with my apixaban?", "P-101", store)

@@ -107,22 +107,30 @@ _SIG_CASE_INSENSITIVE: Tuple[Tuple[str, str], ...] = (
     (r"\bTIW\b", "three times weekly"),
     (r"\bQWK\b", "once weekly"),
     (r"\bqHS\b", "every night at bedtime"),
+    (r"\bqAM\b", "every morning"),
+    (r"\bqPM\b", "every evening"),
     (r"\bnocte\b", "at night"),
     (r"\bPRN\b", "as needed"),
     (r"\bNKDA\b", "no known drug allergies"),
     (r"\bIVPB\b", "intravenous piggyback"),
     (r"\bSubQ\b", "subcutaneous"),
     (r"\bMDI\b", "metered dose inhaler"),
-    (r"\btabs\b", "tablets"),
-    (r"\btab\b", "tablet"),
-    (r"\bcaps\b", "capsules"),
-    (r"\bcap\b", "capsule"),
-    (r"\btsp\b", "teaspoon"),
-    (r"\btbsp\b", "tablespoon"),
-    (r"\bgtts\b", "drops"),
-    (r"\bgtt\b", "drop"),
     (r"\bDr\.", "Doctor"),
     (r"\bph\.\s*", "phone "),
+)
+
+_DOSAGE_ABBREV_COMPILED: Tuple[Tuple[re.Pattern, str], ...] = tuple(
+    (re.compile(pat, re.IGNORECASE), repl)
+    for pat, repl in (
+        (r"\btabs\b", "tablets"),
+        (r"\btab\b", "tablet"),
+        (r"\bcaps\b", "capsules"),
+        (r"\bcap\b", "capsule"),
+        (r"\btsp\b", "teaspoon"),
+        (r"\btbsp\b", "tablespoon"),
+        (r"\bgtts\b", "drops"),
+        (r"\bgtt\b", "drop"),
+    )
 )
 
 _SIG_CASE_SENSITIVE_COMPILED: Tuple[Tuple[re.Pattern, str], ...] = tuple(
@@ -132,10 +140,23 @@ _SIG_CASE_INSENSITIVE_COMPILED: Tuple[Tuple[re.Pattern, str], ...] = tuple(
     (re.compile(pat, re.IGNORECASE), repl) for pat, repl in _SIG_CASE_INSENSITIVE
 )
 
-_ER_GUARD_RE = re.compile(r"\b(?:the|to|at|visit(?:ing)?)\s+$", re.IGNORECASE)
+_ER_LOCATION_GUARD_RE = re.compile(
+    r"\b(?:the|a|an|to|at|from|in|into|of|our|my|your|their|visit(?:ing)?)\s+$",
+    re.IGNORECASE,
+)
+_ER_PRE_STRENGTH_RE = re.compile(
+    r"^\s+\d+(?:\s+point\s+\d+)?\s*(?:milligrams?|micrograms?|grams?|milliliters?|liters?|units?|milliequivalents?|international\s+units?|mg|mcg|g|ml)\b",
+    re.IGNORECASE,
+)
+_ER_DOSAGE_NOUNS: Set[str] = {
+    "tablet", "tablets", "capsule", "capsules", "caplet", "caplets", "pill", "pills",
+}
 _IV_GUARD_RE = re.compile(r"\b(?:stage|grade|type|class|schedule|phase)\s+$", re.IGNORECASE)
 _OD_OPHTHALMIC_RE = re.compile(
-    r"\b(?:drop|drops|gtt|gtts|eye|ophthalmic|instill|apply)\b", re.IGNORECASE
+    r"\b(?:drop|drops|gtt|gtts|eye|eyes|ophthalmic|ocular|instill)\b", re.IGNORECASE
+)
+_NON_OPHTHALMIC_VEHICLE_RE = re.compile(
+    r"\b(?:cream|lotion|gel|patch|skin|topical)\b", re.IGNORECASE
 )
 _STREET_PRECEDING_RE = re.compile(
     r"(?:\d\s+|\b(?:Main|Oak|Elm|Park|Market|Broad|First|Second|Third|"
@@ -145,6 +166,19 @@ _STREET_PRECEDING_RE = re.compile(
 
 # Pre-compiled Pass 1-9 static patterns (eliminates cold first-turn regex compile latency)
 _MD_BULLET_RE = re.compile(r"^\s*[-*]\s+", re.MULTILINE)
+_UNICODE_FRACTION_MAP: Dict[str, str] = {
+    "\u00bd": "1/2",
+    "\u00bc": "1/4",
+    "\u00be": "3/4",
+    "\u2153": "1/3",
+    "\u2154": "2/3",
+    "\u215b": "1/8",
+    "\u215c": "3/8",
+    "\u215d": "5/8",
+    "\u215e": "7/8",
+}
+_UNICODE_FRAC_AFTER_DIGIT_RE = re.compile(r"(\d)\s*([\u00bd\u00bc\u00be\u2153\u2154\u215b\u215c\u215d\u215e])")
+_UNICODE_FRAC_RE = re.compile(r"([\u00bd\u00bc\u00be\u2153\u2154\u215b\u215c\u215d\u215e])")
 _PHONE_11_RE = re.compile(r"\b1-(\d{3})-(\d{3})-(\d{4})\b")
 _PHONE_10_RE = re.compile(r"(?:\((\d{3})\)\s*|\b(\d{3})-)(\d{3})-(\d{4})\b")
 _EMERGENCY_CODE_RE = re.compile(
@@ -155,10 +189,13 @@ _DATE_YMD_RE = re.compile(r"\b(\d{4})-(\d{1,2})-(\d{1,2})\b")
 _TIME_24H_RE = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)\b")
 _DEA_NUM_RE = re.compile(r"\bDEA\s*#\s*([A-Za-z0-9-]+)")
 _RX_ID_RE = re.compile(r"\b([A-Za-z]{2,5})-(\d{3,10})\b")
-_TRAILING_ZERO_RE = re.compile(
+_NAKED_DECIMAL_RE = re.compile(r"(?<!\d)\.(\d+)")
+_TRAILING_INT_ZERO_RE = re.compile(
     r"\b(\d+)\.0+(?=\s*(?:(?:mg|mcg|ug|g|mL|ml|L|mEq|IU|U|cc|units?|tablets?|capsules?)\b|%))"
 )
-_NAKED_DECIMAL_RE = re.compile(r"(?<!\d)\.(\d+)")
+_TRAILING_FRAC_ZERO_RE = re.compile(
+    r"\b(\d+\.\d*?[1-9])0+(?=\s*(?:(?:mg|mcg|ug|g|mL|ml|L|mEq|IU|U|cc|units?|tablets?|capsules?)\b|%))"
+)
 _EXPLICIT_RATIO_RE = re.compile(
     rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\s*/\s*(\d+(?:\.\d+)?)\s*({_RATIO_DENOM_PATTERN})\b"
 )
@@ -168,13 +205,21 @@ _IMPLICIT_RATIO_RE = re.compile(
 _PERCENT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
 _SINGLE_UNIT_RE = re.compile(rf"(\d+(?:\.\d+)?)\s*({_UNIT_PATTERN})\b")
 _DECIMAL_RE = re.compile(r"\b(\d+)\.(\d+)\b")
-_FRAC_1_2_RE = re.compile(r"\b1/2\b")
-_FRAC_1_4_RE = re.compile(r"\b1/4\b")
-_FRAC_3_4_RE = re.compile(r"\b3/4\b")
-_FRAC_1_3_RE = re.compile(r"\b1/3\b")
-_FRAC_2_3_RE = re.compile(r"\b2/3\b")
+_FRACTION_WORDS: Dict[str, str] = {
+    "1/2": "one half",
+    "1/4": "one quarter",
+    "3/4": "three quarters",
+    "1/3": "one third",
+    "2/3": "two thirds",
+    "1/8": "one eighth",
+    "3/8": "three eighths",
+    "5/8": "five eighths",
+    "7/8": "seven eighths",
+}
+_MIXED_FRAC_RE = re.compile(r"\b(\d+)\s+(1/2|1/4|3/4|1/3|2/3|1/8|3/8|5/8|7/8)\b")
+_BARE_FRAC_RE = re.compile(r"\b(1/2|1/4|3/4|1/3|2/3|1/8|3/8|5/8|7/8)\b")
 _RANGE_RE = re.compile(
-    r"\b(\d+)-(\d+)\s+(tablets?|capsules?|pills?|drops?|puffs?|minutes?|hours?|days?|weeks?|months?|milligrams?|micrograms?|milliliters?)\b",
+    r"\b(\d+)-(\d+)\s+(tablets?|capsules?|pills?|drops?|puffs?|teaspoons?|tablespoons?|minutes?|hours?|days?|weeks?|months?|milligrams?|micrograms?|milliliters?)\b",
     re.IGNORECASE,
 )
 _DURATION_X_RE = re.compile(
@@ -288,12 +333,56 @@ def _expand_implicit_ratio(match: re.Match) -> str:
     return f"{v1} {_unit_form(v1, u1)} per {_unit_singular(u2, _PER_DENOM_FORMS)}"
 
 
-def _expand_context_guarded_sigs(text: str) -> str:
-    """Apply context-guarded ER/XR/SR, IV, OD, and St. expansions."""
-    # ER / XR / SR: expand ONLY when NOT preceded by the/to/at/visit(ing)
+_SIG_UNSAFE_RATE_RE = re.compile(
+    r"(?:/\s*(?:kg|m2|m\^2|m²)|per\s+(?:kg|m2|m\^2|m²))\b", re.IGNORECASE
+)
+_SIG_DILUTION_RE = re.compile(r"(?<!\d)(?:1\s*:\s*\d+|\d+\s*:\s*\d{3,})(?:,\d{3})*\b")
+_SIG_TAPER_RE = re.compile(r"\b(?:then\s+stop|taper(?:ing)?|then\b.*\bthen)\b", re.IGNORECASE)
+_LEFTOVER_NUM_SLASH_RE = re.compile(r"\d/\d")
+_LEFTOVER_ALPHA_SLASH_RE = re.compile(r"[A-Za-z]/[A-Za-z]")
+_LEFTOVER_UNICODE_RE = re.compile(r"[\u00bd\u00bc\u00be\u2153\u2154\u215b\u215c\u215d\u215e\u00b5\u03bc°≥≤×]")
+_LEFTOVER_CLINICAL_CI_RE = re.compile(
+    r"\b(?:od|os|ou|po|im|iv|sc|sq|bid|tid|qid|prn|ac|pc|hs|mg|mcg|ug|ml|cc|meq|"
+    r"tab|tabs|cap|caps|tsp|tbsp|gtt|gtts|ung|supp|ivpb|subq|mdi|qhs|qam|qpm|qod|"
+    r"tiw|qwk|nocte|qd|sl|inh)\b",
+    re.IGNORECASE,
+)
+_LEFTOVER_CLINICAL_CS_RE = re.compile(r"\b(?:TOP|STAT|U)\b")
+_LEFTOVER_Q_CODE_RE = re.compile(
+    r"\bq(?:\.[a-z.]+\.?|[0-9]+(?:-[0-9]+)?[a-z]*|[a-tv-z][a-z]{0,4})\b",
+    re.IGNORECASE,
+)
+
+
+def _expand_context_guarded_sigs(
+    text: str,
+    known_drug_surfaces: Optional[Set[str]] = None,
+    route: Optional[str] = None,
+) -> str:
+    """Apply positive-syntax ER/XR/SR, IV, OD, and St. expansions."""
+    known = known_drug_surfaces or set()
+
+    # ER / XR / SR: positive post-nominal drug/dosage-form or pre-strength syntax ONLY
     def _repl_release(m: re.Match) -> str:
         before = text[: m.start()]
-        if _ER_GUARD_RE.search(before):
+        after = text[m.end() :]
+        if _ER_LOCATION_GUARD_RE.search(before):
+            return m.group(0)
+        pre_strength = bool(_ER_PRE_STRENGTH_RE.match(after))
+        before_words = [w.lower() for w in _ALNUM_WORD_RE.findall(before)]
+        post_nominal = False
+        if before_words:
+            if before_words[-1] in _ER_DOSAGE_NOUNS:
+                post_nominal = True
+            else:
+                for span_len in (1, 2, 3):
+                    if len(before_words) >= span_len:
+                        cand = " ".join(before_words[-span_len:])
+                        cand_hyphen = "-".join(before_words[-span_len:])
+                        if cand in known or cand_hyphen in known:
+                            post_nominal = True
+                            break
+        if not (pre_strength or post_nominal):
             return m.group(0)
         return "sustained release" if m.group(0) == "SR" else "extended release"
 
@@ -308,11 +397,15 @@ def _expand_context_guarded_sigs(text: str) -> str:
 
     text = _IV_RE.sub(_repl_iv, text)
 
-    # OD: expand to "right eye" ONLY when preceded within 6 words by ophthalmic cues
+    # OD: expand to "right eye" ONLY on explicit ophthalmic cue (never cream/lotion/gel/patch)
+    route_low = (route or "").strip().lower()
+
     def _repl_od(m: re.Match) -> str:
+        if _NON_OPHTHALMIC_VEHICLE_RE.search(text):
+            return m.group(0)
         before_words = _ALNUM_WORD_RE.findall(text[: m.start()])
         window = " ".join(before_words[-6:])
-        if _OD_OPHTHALMIC_RE.search(window):
+        if route_low == "ophthalmic" or _OD_OPHTHALMIC_RE.search(window):
             return "right eye"
         return m.group(0)
 
@@ -332,6 +425,8 @@ def _expand_context_guarded_sigs(text: str) -> str:
 class ClinicalNormalizer:
     def __init__(self, lexicon_path: Optional[Path] = None, kg: Optional[PharmacyKG] = None):
         self.prefer_phonetic_drugs: Set[str] = set()
+        self.kg: Optional[PharmacyKG] = None
+        self._known_drug_surfaces: Set[str] = set()
         if lexicon_path is not None:
             path = Path(lexicon_path)
             if path.exists():
@@ -339,14 +434,22 @@ class ClinicalNormalizer:
             else:
                 self.phonetic_lexicon = {}
         elif kg is not None:
+            self.kg = kg
             self.phonetic_lexicon = kg.get_phonetic_lexicon()
             self._load_prefer_phonetic(kg)
         elif DEFAULT_KG_PATH.exists():
             loaded_kg = PharmacyKG.load(DEFAULT_KG_PATH)
+            self.kg = loaded_kg
             self.phonetic_lexicon = loaded_kg.get_phonetic_lexicon()
             self._load_prefer_phonetic(loaded_kg)
         else:
             self.phonetic_lexicon = {}
+
+        if self.kg is not None:
+            self._known_drug_surfaces.update(d.lower() for d in self.kg.drugs)
+            self._known_drug_surfaces.update(b.lower() for b in self.kg.brand_to_drug)
+        self._known_drug_surfaces.update(d.lower() for d in self.phonetic_lexicon)
+
         self._phonetic_patterns: List[Tuple[str, re.Pattern, str]] = [
             (drug.lower(), re.compile(rf"\b{re.escape(drug)}\b", re.IGNORECASE), respelling)
             for drug, respelling in self.phonetic_lexicon.items()
@@ -364,12 +467,19 @@ class ClinicalNormalizer:
         text: str,
         use_phonetics: bool = False,
         phonetic_targets: Optional[List[str]] = None,
+        *,
+        route: Optional[str] = None,
     ) -> str:
         out = text.strip()
 
-        # Pass 1 — Markdown & Unicode Symbol Sanitization
+        # Pass 1 — Markdown & Unicode Symbol Sanitization (including dashes & vulgar fractions)
         out = _MD_BULLET_RE.sub("", out)
         out = out.replace("**", "").replace("__", "").replace("`", "")
+        out = out.replace("\u2013", "-").replace("\u2014", "-").replace("\u2212", "-")
+        out = _UNICODE_FRAC_AFTER_DIGIT_RE.sub(
+            lambda m: f"{m.group(1)} {_UNICODE_FRACTION_MAP[m.group(2)]}", out
+        )
+        out = _UNICODE_FRAC_RE.sub(lambda m: _UNICODE_FRACTION_MAP[m.group(1)], out)
         out = out.replace("\u00b5g", "mcg").replace("\u03bcg", "mcg")
         out = out.replace("×", "x")
         out = out.replace("°F", " degrees Fahrenheit").replace("°C", " degrees Celsius")
@@ -399,9 +509,10 @@ class ClinicalNormalizer:
             out,
         )
 
-        # Pass 5 — ISMP Decimal Cleanup
-        out = _TRAILING_ZERO_RE.sub(r"\1", out)
+        # Pass 5 — ISMP Decimal Cleanup (leading zero repair, then integer & fractional trailing zeros)
         out = _NAKED_DECIMAL_RE.sub(r"0.\1", out)
+        out = _TRAILING_INT_ZERO_RE.sub(r"\1", out)
+        out = _TRAILING_FRAC_ZERO_RE.sub(r"\1", out)
 
         # Pass 6 — Concentrations, Dual-Ingredient Ratios & Percentages
         out = _EXPLICIT_RATIO_RE.sub(_expand_explicit_ratio, out)
@@ -414,20 +525,21 @@ class ClinicalNormalizer:
             out,
         )
 
-        # Pass 8 — Spoken Decimals, Dose Fractions & Numeric Ranges
+        # Pass 8 — Spoken Decimals, Mixed & Bare Fractions, Dosage Forms & Numeric Ranges
         out = _DECIMAL_RE.sub(_expand_decimal, out)
-        out = _FRAC_1_2_RE.sub("one half", out)
-        out = _FRAC_1_4_RE.sub("one quarter", out)
-        out = _FRAC_3_4_RE.sub("three quarters", out)
-        out = _FRAC_1_3_RE.sub("one third", out)
-        out = _FRAC_2_3_RE.sub("two thirds", out)
+        out = _MIXED_FRAC_RE.sub(
+            lambda m: f"{m.group(1)} and {_FRACTION_WORDS[m.group(2)]}", out
+        )
+        out = _BARE_FRAC_RE.sub(lambda m: _FRACTION_WORDS[m.group(1)], out)
+        for pattern_re, replacement in _DOSAGE_ABBREV_COMPILED:
+            out = pattern_re.sub(replacement, out)
         out = _RANGE_RE.sub(r"\1 to \2 \3", out)
 
         # Pass 9 — Word-Bounded Durations & Context-Guarded SIGs
         out = _DURATION_X_RE.sub(r"for \1", out)
         out = _Q_HOUR_RANGE_RE.sub(r"every \1 to \2 hours", out)
         out = _Q_HOUR_SINGLE_RE.sub(r"every \1 hours", out)
-        out = _expand_context_guarded_sigs(out)
+        out = _expand_context_guarded_sigs(out, self._known_drug_surfaces, route=route)
         for pattern_re, replacement in _SIG_CASE_SENSITIVE_COMPILED:
             out = pattern_re.sub(replacement, out)
         for pattern_re, replacement in _SIG_CASE_INSENSITIVE_COMPILED:
@@ -459,3 +571,52 @@ class ClinicalNormalizer:
         # Clean extra whitespace
         out = _WHITESPACE_RE.sub(" ", out).strip()
         return out
+
+    def normalize_clinical_sig(self, raw_sig: str, *, route: Optional[str] = None) -> Optional[str]:
+        """Fail-closed SIG normalizer rejecting un-speakable rates, dilutions, tapers, or leftover codes."""
+        if not raw_sig or not isinstance(raw_sig, str) or not raw_sig.strip():
+            return None
+        sig_str = raw_sig.strip()
+        if _SIG_UNSAFE_RATE_RE.search(sig_str):
+            return None
+        if _SIG_DILUTION_RE.search(sig_str):
+            return None
+        if _SIG_TAPER_RE.search(sig_str):
+            return None
+        route_low = (route or "").strip().lower()
+        if re.search(r"\bOD\b", sig_str, re.IGNORECASE):
+            if _NON_OPHTHALMIC_VEHICLE_RE.search(sig_str):
+                return None
+            if route_low != "ophthalmic" and not _OD_OPHTHALMIC_RE.search(sig_str):
+                return None
+
+        spoken = self.normalize(sig_str, route=route)
+        if not spoken:
+            return None
+        if _LEFTOVER_NUM_SLASH_RE.search(spoken) or _LEFTOVER_ALPHA_SLASH_RE.search(spoken):
+            return None
+        if _LEFTOVER_UNICODE_RE.search(spoken):
+            return None
+        if _LEFTOVER_CLINICAL_CI_RE.search(spoken) or _LEFTOVER_CLINICAL_CS_RE.search(spoken):
+            return None
+        if _LEFTOVER_Q_CODE_RE.search(spoken):
+            return None
+        return spoken
+
+
+_DEFAULT_NORMALIZER: Optional[ClinicalNormalizer] = None
+
+
+def normalize_clinical_sig(
+    raw_sig: str,
+    *,
+    route: Optional[str] = None,
+    normalizer: Optional[ClinicalNormalizer] = None,
+) -> Optional[str]:
+    """Module-level fail-closed clinical SIG normalizer helper (M5)."""
+    global _DEFAULT_NORMALIZER
+    if normalizer is not None:
+        return normalizer.normalize_clinical_sig(raw_sig, route=route)
+    if _DEFAULT_NORMALIZER is None:
+        _DEFAULT_NORMALIZER = ClinicalNormalizer()
+    return _DEFAULT_NORMALIZER.normalize_clinical_sig(raw_sig, route=route)

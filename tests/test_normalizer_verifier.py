@@ -14,9 +14,13 @@ import copy
 import io
 import json
 import logging
+import math
+import random
+import struct
 import sys
 import tempfile
 import unittest
+import uuid
 import wave
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -57,7 +61,23 @@ from rxvoice.telemetry import (
 
 
 def _make_wav_bytes(duration_sec: float = 2.0, sample_rate: int = 24000) -> bytes:
-    """Create a valid silent PCM WAV buffer of exact duration_sec."""
+    """Create a valid non-silent 440 Hz sine-wave PCM WAV buffer of exact duration_sec."""
+    n_frames = max(0, int(duration_sec * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        samples = [
+            int(6000 * math.sin(2.0 * math.pi * 440.0 * i / float(sample_rate)))
+            for i in range(n_frames)
+        ]
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return buf.getvalue()
+
+
+def _make_silent_wav_bytes(duration_sec: float = 2.0, sample_rate: int = 24000) -> bytes:
+    """Create a valid all-zero silent PCM WAV buffer."""
     n_frames = max(0, int(duration_sec * sample_rate))
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -65,6 +85,23 @@ def _make_wav_bytes(duration_sec: float = 2.0, sample_rate: int = 24000) -> byte
         wf.setsampwidth(2)
         wf.setframerate(sample_rate)
         wf.writeframes(b"\x00\x00" * n_frames)
+    return buf.getvalue()
+
+
+def _make_modulated_speech_wav_bytes(duration_sec: float = 1.0, sample_rate: int = 24000) -> bytes:
+    """Create an amplitude-modulated speech-like WAV (alternating active syllables and pauses)."""
+    n_frames = max(0, int(duration_sec * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        samples = []
+        block = int(sample_rate * 0.05)  # 50 ms syllables / pauses
+        for i in range(n_frames):
+            amp = 8000 if ((i // block) % 2 == 0) else 200
+            samples.append(int(amp * math.sin(2.0 * math.pi * 320.0 * i / float(sample_rate))))
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
     return buf.getvalue()
 
 
@@ -463,7 +500,7 @@ class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
             self.assertIn("prednisone", failures[0])
 
     def test_telemetry_timings_and_zero_phi_logging(self) -> None:
-        build_all(fetch_live=False)
+        build_all(fetch_live=False, reset_db=True)
         store = PharmacyMemoryStore()
         store.preload()
 
@@ -514,9 +551,12 @@ class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
             self.assertGreaterEqual(tel.total_turn_ms, inner_sum * 0.99)
 
             log_turn_telemetry(tel)
+            safe_payload = tel.to_safe_dict()
+            self.assertEqual(uuid.UUID(safe_payload["trace_id"]).version, 4)
             table = format_telemetry_table([tel])
             self.assertIn("phi-audit-01", table)
             self.assertIn("refill_confirmed", table)
+            self.assertIn("overall", table)
 
             all_logs = "\n".join(tel_handler.messages + nlu_handler.messages)
             self.assertTrue(len(tel_handler.messages) >= 1)
@@ -609,7 +649,10 @@ class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
         for mt in mt_rows:
             self.assertTrue(mt["L3_state_ok"], f"Multi-turn L3 failed: {mt}")
             self.assertTrue(mt["L3_db_state_ok"], f"Multi-turn DB state failed: {mt}")
-            self.assertTrue(mt["L4_audio_ok"], f"Multi-turn L4 failed: {mt}")
+            self.assertIsNone(mt["L4_audio_ok"])
+            self.assertTrue(mt["L4_readback_ok"], f"Multi-turn L4 failed: {mt}")
+            self.assertEqual(mt["voice_gate_status"], "incomplete")
+            self.assertEqual(mt["text_gate_status"], "pass")
             self.assertTrue(mt["hard_gate_passed"], f"Multi-turn hard gate failed: {mt}")
 
         # 3. Priority / case_ids filtering + trials=2 reliability (pass@k & pass^k)
@@ -634,15 +677,35 @@ class TestGradiumBridgeStreamingPrivacyAndTelemetry(unittest.TestCase):
         self.assertFalse(flaky_rel["flaky-case"]["pass_pow_k"])
         self.assertEqual(flaky_rel["flaky-case"]["flake_rate"], 0.5)
 
-        # 4. Telephony 8 kHz + SNR noise perturbation & PCM artifact diagnostics
-        clean_wav = _make_wav_bytes(0.5, sample_rate=24000)
-        noisy_wav = apply_telephony_noise_wav(clean_wav, snr_db=18.0, downsample_8khz=True, seed=42)
-        self.assertNotEqual(clean_wav, noisy_wav)
-        clean_art = check_audio_artifacts(clean_wav)
-        noisy_art = check_audio_artifacts(noisy_wav)
-        self.assertTrue(clean_art["is_silent"])
-        self.assertFalse(noisy_art["is_silent"])
-        self.assertLess(noisy_art["clipped_pct"], 5.0)
+        # 4. Telephony 8 kHz + SNR noise perturbation & PCM artifact diagnostics (M8)
+        silent_wav = _make_silent_wav_bytes(0.5, sample_rate=24000)
+        noisy_silent = apply_telephony_noise_wav(silent_wav, snr_db=18.0, downsample_8khz=True, seed=42)
+        silent_art = check_audio_artifacts(noisy_silent)
+        self.assertTrue(silent_art["is_silent"])
+        self.assertFalse(silent_art["has_speech_signal"])
+
+        # Modulated speech-like signal has has_speech_signal=True before & after noise
+        speech_wav = _make_modulated_speech_wav_bytes(0.6, sample_rate=24000)
+        speech_art = check_audio_artifacts(speech_wav)
+        self.assertFalse(speech_art["is_silent"])
+        self.assertTrue(speech_art["has_speech_signal"])
+        noisy_speech = apply_telephony_noise_wav(speech_wav, snr_db=18.0, downsample_8khz=True, seed=42)
+        noisy_speech_art = check_audio_artifacts(noisy_speech)
+        self.assertFalse(noisy_speech_art["is_silent"])
+        self.assertTrue(noisy_speech_art["has_speech_signal"])
+        self.assertLess(noisy_speech_art["clipped_pct"], 5.0)
+
+        # Stationary white noise fails 20 ms frame-RMS modulation check
+        rng = random.Random(7)
+        noise_samples = [max(-32768, min(32767, int(rng.gauss(0, 1200)))) for _ in range(12000)]
+        nbuf = io.BytesIO()
+        with wave.open(nbuf, "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(24000)
+            wf.writeframes(struct.pack(f"<{len(noise_samples)}h", *noise_samples))
+        white_art = check_audio_artifacts(nbuf.getvalue())
+        self.assertFalse(white_art["has_speech_signal"])
 
 
 if __name__ == "__main__":

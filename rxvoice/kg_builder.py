@@ -17,9 +17,15 @@ import urllib.request
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
-from .knowledge_graph import PharmacyKG, poca_similarity
+from .knowledge_graph import (
+    VALID_PHONETIC_STATUSES,
+    PharmacyKG,
+    _phonetic_key,
+    poca_similarity,
+    validate_kg_schema,
+)
 
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
 
@@ -35,7 +41,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Penicillin-class antibiotic. Take with meals to reduce stomach upset; do not take if allergic to penicillin.",
         "phonetic": "uh-mok-sih-sil-in klav-yoo-luh-nate",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 12,
     },
@@ -45,7 +51,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Blood thinner. Watch for unusual bruising or bleeding.",
         "phonetic": "uh-pik-suh-ban",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 18,
     },
@@ -55,7 +61,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Statin lipid-lowering agent. Report unexplained muscle pain, tenderness, or dark urine.",
         "phonetic": "uh-tor-vuh-stat-in",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 1,
     },
@@ -65,7 +71,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Take with meals to reduce stomach upset; avoid excessive alcohol.",
         "phonetic": "met-for-min",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 2,
     },
@@ -75,7 +81,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antihypertensive vasodilator. Monitor blood pressure and rise slowly to prevent dizziness.",
         "phonetic": "hy-dral-uh-zeen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 46,
     },
@@ -85,7 +91,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antihistamine. May cause drowsiness; avoid alcohol and driving until you know how it affects you.",
         "phonetic": "hy-drok-sih-zeen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 36,
     },
@@ -95,7 +101,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Corticosteroid. Take with food and do not stop taking abruptly without medical advice.",
         "phonetic": "pred-nih-zone",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 22,
     },
@@ -105,7 +111,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Corticosteroid. Take with food and monitor blood glucose if you have diabetes.",
         "phonetic": "pred-nih-soh-lone",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 54,
     },
@@ -115,7 +121,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Sulfonylurea. Take 30 minutes before breakfast and watch for low blood sugar.",
         "phonetic": "glip-ih-zide",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 41,
     },
@@ -125,7 +131,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Sulfonylurea. Watch closely for prolonged low blood sugar, especially in older adults.",
         "phonetic": "gly-byoo-ride",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 68,
     },
@@ -135,7 +141,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "NSAID pain reliever. Take with food and avoid combining with other NSAIDs.",
         "phonetic": "sel-uh-kok-sib",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 44,
     },
@@ -145,7 +151,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "SSRI antidepressant. Do not stop taking abruptly without consulting your doctor.",
         "phonetic": "sih-tal-oh-pram",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 26,
     },
@@ -155,7 +161,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Take on an empty stomach 30 to 60 minutes before breakfast.",
         "phonetic": "lee-voe-thy-rok-seen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 3,
     },
@@ -165,7 +171,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "NSAID pain reliever. Take with food to reduce stomach irritation.",
         "phonetic": "eye-byoo-pro-fen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 15,
     },
@@ -175,7 +181,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "ACE inhibitor for blood pressure. Report swelling of the face or persistent cough.",
         "phonetic": "ly-sin-oh-pril",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 4,
     },
@@ -186,7 +192,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Penicillin-class antibiotic. Finish the full course; do not take if allergic to penicillin.",
         "phonetic": "uh-mok-sih-sil-in",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 11,
     },
@@ -196,7 +202,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Beta-lactamase inhibitor combined with amoxicillin to fight resistant bacteria.",
         "phonetic": "klav-yoo-luh-nate",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 95,
     },
@@ -206,7 +212,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Thiazide diuretic. Take in the morning to avoid nighttime urination and stay hydrated.",
         "phonetic": "hy-dro-klor-oh-thy-uh-zide",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 14,
     },
@@ -216,7 +222,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antibacterial agent. Drink plenty of fluids and finish the full prescribed course.",
         "phonetic": "try-meth-oh-prim",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 88,
     },
@@ -226,7 +232,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Sulfonamide antibiotic. Drink plenty of water and report any new skin rash immediately.",
         "phonetic": "sul-fuh-meth-ok-suh-zole",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 85,
     },
@@ -236,7 +242,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Sulfonamide antibiotic combination. Drink plenty of water and stop if a rash develops.",
         "phonetic": "sul-fuh-meth-ok-suh-zole try-meth-oh-prim",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 38,
     },
@@ -257,7 +263,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Calcium channel blocker for blood pressure. May cause mild ankle swelling or dizziness.",
         "phonetic": "am-loh-dih-peen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 5,
     },
@@ -267,7 +273,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "ARB blood pressure medication. Avoid potassium supplements unless approved by your doctor.",
         "phonetic": "loh-sar-tan",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 8,
     },
@@ -277,7 +283,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Beta-blocker for heart rate and blood pressure. Do not stop taking abruptly.",
         "phonetic": "meh-toh-pro-lol",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 6,
     },
@@ -287,7 +293,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Beta-blocker. Take with food to reduce dizziness and do not stop abruptly.",
         "phonetic": "kar-veh-dih-lol",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 27,
     },
@@ -297,7 +303,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Loop diuretic water pill. Take early in the day and monitor for dizziness or leg cramps.",
         "phonetic": "fyoo-roh-suh-mide",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 19,
     },
@@ -307,7 +313,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Potassium-sparing diuretic. Avoid potassium supplements and salt substitutes without doctor approval.",
         "phonetic": "spy-roh-no-lak-tone",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 39,
     },
@@ -317,7 +323,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Statin taken in the evening. Avoid grapefruit juice and report unexplained muscle pain.",
         "phonetic": "sim-vuh-stat-in",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 16,
     },
@@ -327,7 +333,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Statin lipid-lowering agent. Report unexplained muscle pain or weakness.",
         "phonetic": "roh-soo-vuh-stat-in",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 13,
     },
@@ -337,7 +343,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Statin cholesterol medication. Report unexplained muscle pain or tenderness.",
         "phonetic": "prav-uh-stat-in",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 32,
     },
@@ -347,7 +353,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "ACE inhibitor for blood pressure. Report facial swelling or persistent dry cough.",
         "phonetic": "eh-nal-uh-pril",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 58,
     },
@@ -357,7 +363,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "ACE inhibitor for blood pressure. Report facial swelling or persistent dry cough.",
         "phonetic": "ram-ih-pril",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 60,
     },
@@ -367,7 +373,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Blood thinner requiring regular INR checks. Keep vitamin K intake consistent and watch for bleeding.",
         "phonetic": "wor-fuh-rin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 40,
     },
@@ -377,7 +383,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Anticoagulant blood thinner. Take higher doses with food and watch for unusual bleeding.",
         "phonetic": "riv-uh-rok-suh-ban",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 45,
     },
@@ -387,7 +393,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antiplatelet blood thinner. Watch for unusual bruising or bleeding and do not stop abruptly.",
         "phonetic": "kloh-pid-oh-grel",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 25,
     },
@@ -397,7 +403,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Salicylate pain reliever and antiplatelet. Take with food and watch for stomach upset or bleeding.",
         "phonetic": "",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 20,
     },
@@ -407,7 +413,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Potassium supplement. Take with food and a full glass of water.",
         "phonetic": "",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 33,
     },
@@ -417,7 +423,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Heart rhythm medication. Use sunscreen and report shortness of breath or vision changes.",
         "phonetic": "am-ee-oh-duh-rone",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 70,
     },
@@ -427,7 +433,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Heart medication with a narrow safety range. Report nausea, vision halos, or slow pulse.",
         "phonetic": "dih-jok-sin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 74,
     },
@@ -437,7 +443,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Calcium channel blocker for blood pressure and heart rate. Swallow extended-release capsules whole.",
         "phonetic": "dil-ty-uh-zem",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 49,
     },
@@ -447,7 +453,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Blood pressure medication. May cause drowsiness; do not stop abruptly to avoid rebound hypertension.",
         "phonetic": "klon-ih-deen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 51,
     },
@@ -458,7 +464,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "SGLT2 inhibitor for diabetes and heart health. Stay hydrated and report signs of infection.",
         "phonetic": "em-puh-glih-floh-zin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 34,
     },
@@ -468,7 +474,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "GLP-1 medication. May cause nausea; report severe abdominal pain immediately.",
         "phonetic": "sem-uh-gloo-tide",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 30,
     },
@@ -478,27 +484,29 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "DPP-4 inhibitor for blood sugar. Report severe stomach pain or joint pain.",
         "phonetic": "sih-tuh-glip-tin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 55,
     },
     "insulin glargine": {
         "rxcui": "274783",
+        "route": "subcutaneous",
         "is_combination": False,
         "warning": "Long-acting basal insulin. Inject at the same time daily and monitor blood sugar.",
         "phonetic": "in-suh-lin glar-jeen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 28,
     },
     "insulin lispro": {
         "rxcui": "86009",
+        "route": "subcutaneous",
         "is_combination": False,
         "warning": "Rapid-acting mealtime insulin. Inject right before eating and watch for low blood sugar.",
         "phonetic": "in-suh-lin lis-pro",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 47,
     },
@@ -508,7 +516,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Corticosteroid. Take with food and follow the tapering schedule exactly.",
         "phonetic": "meth-il-pred-nih-soh-lone",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 42,
     },
@@ -519,7 +527,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Penicillin-class antibiotic. Take on an empty stomach; do not take if allergic to penicillin.",
         "phonetic": "am-pih-sil-in",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 78,
     },
@@ -529,7 +537,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Cephalosporin antibiotic. Finish the entire prescribed course even if you feel better.",
         "phonetic": "sef-uh-lek-sin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 31,
     },
@@ -539,7 +547,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Macrolide antibiotic. Finish all doses and report any irregular heartbeat or severe diarrhea.",
         "phonetic": "uh-zith-roh-my-sin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 24,
     },
@@ -549,7 +557,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Macrolide antibiotic with many drug interactions. Check with your pharmacist before combining medications.",
         "phonetic": "kluh-rith-roh-my-sin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 75,
     },
@@ -559,7 +567,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Fluoroquinolone antibiotic. Separate from dairy or calcium and report tendon pain immediately.",
         "phonetic": "sip-roh-flok-suh-sin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 48,
     },
@@ -569,7 +577,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Fluoroquinolone antibiotic. Stay hydrated and report tendon pain or swelling immediately.",
         "phonetic": "lee-voe-flok-suh-sin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 59,
     },
@@ -579,7 +587,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Tetracycline antibiotic. Take with plenty of water, stay upright for 30 minutes, and use sunscreen.",
         "phonetic": "dok-sih-sy-kleen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 35,
     },
@@ -589,7 +597,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Nitroimidazole antibiotic. Avoid all alcohol during treatment and for 3 days after.",
         "phonetic": "met-roh-ny-duh-zole",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 50,
     },
@@ -599,7 +607,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Urinary tract antibiotic. Take with food to improve absorption and reduce nausea.",
         "phonetic": "ny-tro-fyoo-ran-toh-in",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 52,
     },
@@ -609,7 +617,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antifungal medication. Check with your pharmacist for potential drug interactions.",
         "phonetic": "floo-kon-uh-zole",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 43,
     },
@@ -619,7 +627,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antifungal medication. Report yellowing of the skin or eyes, or unusual fatigue.",
         "phonetic": "ter-bin-uh-feen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 72,
     },
@@ -629,7 +637,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Sulfonamide anti-inflammatory. Take with food and drink plenty of water.",
         "phonetic": "sul-fuh-sal-uh-zeen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 79,
     },
@@ -640,7 +648,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "SSRI antidepressant. Take consistently every day and do not stop abruptly.",
         "phonetic": "ser-truh-leen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 10,
     },
@@ -650,7 +658,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "SSRI antidepressant. Take in the morning and do not stop abruptly without medical guidance.",
         "phonetic": "floo-ok-suh-teen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 21,
     },
@@ -660,7 +668,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "SSRI antidepressant. Do not stop taking abruptly without consulting your prescriber.",
         "phonetic": "es-sih-tal-oh-pram",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 17,
     },
@@ -670,7 +678,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "SNRI medication. Swallow capsules whole and do not stop abruptly.",
         "phonetic": "doo-lok-suh-teen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 23,
     },
@@ -680,7 +688,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "SNRI medication. Take with food and do not stop taking abruptly.",
         "phonetic": "ven-luh-fak-seen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 37,
     },
@@ -690,7 +698,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antidepressant. Swallow extended-release tablets whole and do not exceed your prescribed dose.",
         "phonetic": "byoo-pro-pee-on",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 20,
     },
@@ -700,7 +708,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Sedating antidepressant. Take shortly after a meal or light snack at bedtime.",
         "phonetic": "traz-oh-done",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 24,
     },
@@ -710,7 +718,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Tricyclic medication. May cause drowsiness or dry mouth; rise slowly from sitting.",
         "phonetic": "am-ih-trip-tih-leen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 56,
     },
@@ -760,7 +768,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Nerve pain and seizure medication. May cause drowsiness or dizziness; do not stop abruptly.",
         "phonetic": "gab-uh-pen-tin",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 7,
     },
@@ -780,7 +788,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Anticonvulsant and mood stabilizer. Seek urgent medical care if any new skin rash appears.",
         "phonetic": "luh-moh-trih-jeen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 57,
     },
@@ -790,7 +798,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Migraine and seizure medication. Drink plenty of water and report vision changes promptly.",
         "phonetic": "toh-peer-uh-mate",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 61,
     },
@@ -800,7 +808,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "MAOI medication. Check with your pharmacist before taking antidepressants, decongestants, or pain medicines.",
         "phonetic": "seh-lej-ih-leen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 90,
     },
@@ -810,7 +818,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "MAOI antidepressant. Avoid high-tyramine foods and check every new medication with your pharmacist.",
         "phonetic": "fen-el-zeen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 92,
     },
@@ -846,6 +854,11 @@ SEED_DRUGS: Dict[str, dict] = {
     },
     "oxycodone er": {
         "rxcui": "828576",
+        "active_ingredient": "oxycodone",
+        "salt": "hcl",
+        "release_form": "ER",
+        "dosage_form": "tablet",
+        "route": "oral",
         "is_combination": False,
         "warning": "Extended-release Schedule II opioid. Swallow tablets whole; do not crush or chew.",
         "phonetic": "ok-see-koh-done extended release",
@@ -860,7 +873,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Opioid antagonist. Do not use any opioid medications while taking naltrexone.",
         "phonetic": "nal-trek-sone",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 77,
     },
@@ -870,7 +883,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Pain reliever and fever reducer. Do not exceed 3000 mg per day from all sources.",
         "phonetic": "uh-see-tuh-min-oh-fen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 15,
     },
@@ -880,7 +893,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "NSAID pain reliever. Take with food and avoid combining with other NSAIDs.",
         "phonetic": "nuh-prok-sen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 32,
     },
@@ -890,7 +903,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "NSAID pain reliever. Take with food and avoid taking with other NSAIDs.",
         "phonetic": "meh-lok-sih-kam",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 28,
     },
@@ -900,7 +913,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Strong short-term NSAID. Do not use for more than 5 days or combine with other NSAIDs.",
         "phonetic": "kee-tor-oh-lak",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 76,
     },
@@ -911,7 +924,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Proton pump inhibitor for acid reflux. Take 30 to 60 minutes before a meal.",
         "phonetic": "oh-mep-ruh-zole",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 9,
     },
@@ -921,7 +934,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Proton pump inhibitor for acid reflux. Swallow tablets whole before a meal.",
         "phonetic": "pan-toh-pruh-zole",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 16,
     },
@@ -931,17 +944,18 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "H2 acid reducer for heartburn. Take before meals or at bedtime as directed.",
         "phonetic": "fuh-moh-tih-deen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 31,
     },
     "albuterol sulfate": {
         "rxcui": "435",
+        "route": "inhalation",
         "is_combination": False,
         "warning": "Rescue bronchodilator inhaler. Shake well before use and report worsening shortness of breath.",
         "phonetic": "al-byoo-ter-ol sul-fate",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 7,
     },
@@ -951,7 +965,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Corticosteroid spray or inhaler. Rinse mouth after oral inhaler use to prevent thrush.",
         "phonetic": "floo-tik-uh-sone",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 19,
     },
@@ -961,7 +975,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Asthma and allergy controller. Take once daily in the evening; not for acute asthma attacks.",
         "phonetic": "mon-teh-loo-kast",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 23,
     },
@@ -971,7 +985,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Antihistamine for allergies. Usually non-drowsy, though mild drowsiness can occur.",
         "phonetic": "seh-teer-ih-zeen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 27,
     },
@@ -981,7 +995,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Non-drowsy antihistamine for seasonal allergies. Take once daily.",
         "phonetic": "lor-at-uh-deen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 34,
     },
@@ -991,7 +1005,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Sedating antihistamine. Causes marked drowsiness; avoid driving and alcohol.",
         "phonetic": "dy-fen-hy-druh-meen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": True,
         "dispense_rank": 40,
     },
@@ -1001,7 +1015,7 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Muscle relaxant. Causes drowsiness and dry mouth; avoid alcohol.",
         "phonetic": "sy-kloh-ben-zuh-preen",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 38,
     },
@@ -1011,17 +1025,18 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Gout prevention medication. Drink plenty of water and stop immediately if a skin rash appears.",
         "phonetic": "al-oh-pyoo-rih-nol",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 36,
     },
     "adalimumab": {
         "rxcui": "327361",
+        "route": "subcutaneous",
         "is_combination": False,
         "warning": "Biologic injection. Keep refrigerated and report fever or signs of infection promptly.",
         "phonetic": "ad-uh-lim-yoo-mab",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 62,
     },
@@ -1031,9 +1046,29 @@ SEED_DRUGS: Dict[str, dict] = {
         "warning": "Migraine medication. Take at first sign of migraine; report chest tightness promptly.",
         "phonetic": "soo-muh-trip-tan",
         "prefer_phonetic": False,
-        "dea_schedule": None,
+        "dea_schedule": "UNSCHEDULED",
         "common_otc": False,
         "dispense_rank": 50,
+    },
+    "hydrocodone": {
+        "rxcui": "5489",
+        "is_combination": False,
+        "warning": "Schedule II opioid pain reliever. Causes drowsiness; avoid alcohol and sedatives.",
+        "phonetic": "hy-dro-koh-done",
+        "prefer_phonetic": False,
+        "dea_schedule": "C-II",
+        "common_otc": False,
+        "dispense_rank": 73,
+    },
+    "rifampin": {
+        "rxcui": "9384",
+        "is_combination": False,
+        "warning": "Antibiotic that speeds clearance of many medications and turns body fluids orange-red.",
+        "phonetic": "rih-fam-pin",
+        "prefer_phonetic": False,
+        "dea_schedule": "UNSCHEDULED",
+        "common_otc": False,
+        "dispense_rank": 82,
     },
 }
 
@@ -1044,6 +1079,7 @@ COMBO_INGREDIENTS: List[Tuple[str, str]] = [
     ("sulfamethoxazole-trimethoprim", "sulfamethoxazole"),
     ("sulfamethoxazole-trimethoprim", "trimethoprim"),
     ("acetaminophen-hydrocodone", "acetaminophen"),
+    ("acetaminophen-hydrocodone", "hydrocodone"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -1056,6 +1092,7 @@ CURATED_BRANDS: Dict[str, str] = {
     "eliquis": "apixaban",
     "lipitor": "atorvastatin",
     "glucophage": "metformin",
+    "glucophage xr": "metformin",
     "fortamet": "metformin",
     "glumetza": "metformin",
     "apresoline": "hydralazine",
@@ -1066,6 +1103,7 @@ CURATED_BRANDS: Dict[str, str] = {
     "prelone": "prednisolone",
     "orapred": "prednisolone",
     "glucotrol": "glipizide",
+    "glucotrol xl": "glipizide",
     "diabeta": "glyburide",
     "micronase": "glyburide",
     "celebrex": "celecoxib",
@@ -1092,6 +1130,7 @@ CURATED_BRANDS: Dict[str, str] = {
     "cozaar": "losartan",
     "lopressor": "metoprolol",
     "toprol": "metoprolol",
+    "toprol xl": "metoprolol",
     "coreg": "carvedilol",
     "lasix": "furosemide",
     "aldactone": "spironolactone",
@@ -1112,6 +1151,8 @@ CURATED_BRANDS: Dict[str, str] = {
     "cordarone": "amiodarone",
     "lanoxin": "digoxin",
     "cardizem": "diltiazem",
+    "cardizem cd": "diltiazem",
+    "cardizem la": "diltiazem",
     "tiazac": "diltiazem",
     "catapres": "clonidine",
     "kapvay": "clonidine",
@@ -1150,14 +1191,19 @@ CURATED_BRANDS: Dict[str, str] = {
     "lexapro": "escitalopram",
     "cymbalta": "duloxetine",
     "effexor": "venlafaxine",
+    "effexor xr": "venlafaxine",
     "wellbutrin": "bupropion",
+    "wellbutrin sr": "bupropion",
+    "wellbutrin xl": "bupropion",
     "zyban": "bupropion",
     "desyrel": "trazodone",
     "elavil": "amitriptyline",
     "xanax": "alprazolam",
+    "xanax xr": "alprazolam",
     "ativan": "lorazepam",
     "klonopin": "clonazepam",
     "ambien": "zolpidem",
+    "ambien cr": "zolpidem",
     "neurontin": "gabapentin",
     "gralise": "gabapentin",
     "lyrica": "pregabalin",
@@ -1197,6 +1243,41 @@ CURATED_BRANDS: Dict[str, str] = {
     "zyloprim": "allopurinol",
     "humira": "adalimumab",
     "imitrex": "sumatriptan",
+    "rifadin": "rifampin",
+}
+
+CURATED_BRAND_SPECS: Dict[str, dict] = {
+    "lopressor": {"ingredient": "metoprolol", "salt": "tartrate", "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "toprol": {"ingredient": "metoprolol", "salt": "succinate", "release_form": "ER", "dosage_form": "tablet", "route": "oral"},
+    "toprol xl": {"ingredient": "metoprolol", "salt": "succinate", "release_form": "ER", "dosage_form": "tablet", "route": "oral"},
+    "wellbutrin": {"ingredient": "bupropion", "salt": "hcl", "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "wellbutrin sr": {"ingredient": "bupropion", "salt": "hcl", "release_form": "SR", "dosage_form": "tablet", "route": "oral"},
+    "wellbutrin xl": {"ingredient": "bupropion", "salt": "hcl", "release_form": "XL", "dosage_form": "tablet", "route": "oral"},
+    "zyban": {"ingredient": "bupropion", "salt": "hcl", "release_form": "SR", "dosage_form": "tablet", "route": "oral"},
+    "cardizem": {"ingredient": "diltiazem", "salt": "hcl", "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "cardizem cd": {"ingredient": "diltiazem", "salt": "hcl", "release_form": "CD", "dosage_form": "capsule", "route": "oral"},
+    "cardizem la": {"ingredient": "diltiazem", "salt": "hcl", "release_form": "LA", "dosage_form": "tablet", "route": "oral"},
+    "tiazac": {"ingredient": "diltiazem", "salt": "hcl", "release_form": "ER", "dosage_form": "capsule", "route": "oral"},
+    "glucophage": {"ingredient": "metformin", "salt": "hcl", "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "glucophage xr": {"ingredient": "metformin", "salt": "hcl", "release_form": "XR", "dosage_form": "tablet", "route": "oral"},
+    "fortamet": {"ingredient": "metformin", "salt": "hcl", "release_form": "ER", "dosage_form": "tablet", "route": "oral"},
+    "glumetza": {"ingredient": "metformin", "salt": "hcl", "release_form": "ER", "dosage_form": "tablet", "route": "oral"},
+    "effexor": {"ingredient": "venlafaxine", "salt": "hcl", "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "effexor xr": {"ingredient": "venlafaxine", "salt": "hcl", "release_form": "XR", "dosage_form": "capsule", "route": "oral"},
+    "xanax": {"ingredient": "alprazolam", "salt": None, "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "xanax xr": {"ingredient": "alprazolam", "salt": None, "release_form": "XR", "dosage_form": "tablet", "route": "oral"},
+    "ambien": {"ingredient": "zolpidem", "salt": "tartrate", "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "ambien cr": {"ingredient": "zolpidem", "salt": "tartrate", "release_form": "CR", "dosage_form": "tablet", "route": "oral"},
+    "glucotrol": {"ingredient": "glipizide", "salt": None, "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "glucotrol xl": {"ingredient": "glipizide", "salt": None, "release_form": "XL", "dosage_form": "tablet", "route": "oral"},
+    "roxicodone": {"ingredient": "oxycodone", "salt": "hcl", "release_form": "IR", "dosage_form": "tablet", "route": "oral"},
+    "oxycontin": {"ingredient": "oxycodone", "salt": "hcl", "release_form": "ER", "dosage_form": "tablet", "route": "oral"},
+    "ms contin": {"ingredient": "morphine sulfate", "salt": "sulfate", "release_form": "ER", "dosage_form": "tablet", "route": "oral"},
+    "kadian": {"ingredient": "morphine sulfate", "salt": "sulfate", "release_form": "ER", "dosage_form": "capsule", "route": "oral"},
+    "macrobid": {"ingredient": "nitrofurantoin", "salt": "monohydrate/macrocrystals", "release_form": "ER", "dosage_form": "capsule", "route": "oral"},
+    "macrodantin": {"ingredient": "nitrofurantoin", "salt": "macrocrystals", "release_form": "IR", "dosage_form": "capsule", "route": "oral"},
+    "flonase": {"ingredient": "fluticasone", "salt": "propionate", "release_form": None, "dosage_form": "spray", "route": "nasal"},
+    "flovent": {"ingredient": "fluticasone", "salt": "propionate", "release_form": None, "dosage_form": "inhaler", "route": "inhalation"},
 }
 
 _OTC_BRAND_STOPWORDS = (
@@ -1263,6 +1344,7 @@ PHARM_CLASSES: Dict[str, dict] = {
     "epc:cephalosporin": {"label": "Cephalosporin Antibacterial [EPC]", "source": "DAILYMED"},
     "epc:macrolide": {"label": "Macrolide Antimicrobial [EPC]", "source": "DAILYMED"},
     "epc:strong_cyp3a4_inhibitor": {"label": "Strong CYP3A4 Inhibitor", "source": "CURATED"},
+    "epc:strong_cyp3a4_inducer": {"label": "Strong CYP3A4 Inducer", "source": "CURATED"},
     "epc:fluoroquinolone": {"label": "Fluoroquinolone Antibacterial [EPC]", "source": "DAILYMED"},
     "epc:tetracycline": {"label": "Tetracycline-class Drug [EPC]", "source": "DAILYMED"},
     "epc:nitroimidazole": {"label": "Nitroimidazole Antimicrobial [EPC]", "source": "DAILYMED"},
@@ -1397,6 +1479,8 @@ DRUG_CLASSES: Dict[str, List[str]] = {
     "allopurinol": ["epc:xanthine_oxidase_inhibitor"],
     "adalimumab": ["epc:tnf_blocker"],
     "sumatriptan": ["epc:triptan"],
+    "hydrocodone": ["epc:opioid_agonist"],
+    "rifampin": ["epc:strong_cyp3a4_inducer"],
 }
 
 # ---------------------------------------------------------------------------
@@ -1467,9 +1551,9 @@ ALLERGY_GROUPS: Dict[str, dict] = {
     },
     "opioid_agonist": {
         "label": "Opioid Agonist",
-        "aliases": ["opioid", "opioids", "narcotic", "morphine", "codeine"],
+        "aliases": ["opioid", "opioids", "narcotic", "morphine", "codeine", "hydrocodone"],
         "exclude_terms": [],
-        "drugs": ["morphine sulfate", "oxycodone", "oxycodone er", "acetaminophen-hydrocodone", "tramadol"],
+        "drugs": ["morphine sulfate", "oxycodone", "oxycodone er", "hydrocodone", "acetaminophen-hydrocodone", "tramadol"],
     },
     "corticosteroid": {
         "label": "Corticosteroid",
@@ -1538,6 +1622,13 @@ ALLERGY_GROUPS: Dict[str, dict] = {
 # Step E: Pluggable DDI Adapters (ONC + Curated, DDInter, Prod Compendium Stub)
 # ---------------------------------------------------------------------------
 
+SUPPRESSED_FALSE_POSITIVE_PAIRS: Dict[FrozenSet[str], str] = {
+    frozenset({"apixaban", "acetaminophen"}): (
+        "Clinically verified non-interacting analgesic option for patients on Factor Xa anticoagulants (unlike NSAIDs)."
+    ),
+}
+
+
 def _normalize_ddi_edge(
     a: str,
     b: str,
@@ -1558,6 +1649,8 @@ def _normalize_ddi_edge(
         "severity": severity,
         "guidance": guidance,
         "source": source,
+        "evidence_sources": [source],
+        "has_source_conflict": False,
     }
 
 
@@ -1578,7 +1671,7 @@ class ONCAndCuratedDDIAdapter(DDIAdapter):
         ("epc:tca", "epc:maoi", "contraindicated", "Do not combine tricyclic antidepressants with MAOIs due to serotonin syndrome and hypertensive crisis risk."),
         ("epc:tca", "selegiline", "contraindicated", "Do not combine tricyclic antidepressants with selegiline due to serotonin syndrome risk."),
         ("fluoxetine", "epc:maoi", "contraindicated", "Do not combine fluoxetine with MAOIs; a five-week washout is required after stopping fluoxetine."),
-        ("epc:statin", "epc:strong_cyp3a4_inhibitor", "contraindicated", "Avoid strong CYP3A4 inhibitors like clarithromycin with statins due to severe muscle injury risk."),
+        ("simvastatin", "epc:strong_cyp3a4_inhibitor", "contraindicated", "Do not combine simvastatin with strong CYP3A4 inhibitors like clarithromycin due to severe muscle injury risk."),
         ("epc:potassium_supplement", "epc:potassium_sparing_diuretic", "contraindicated", "Combining potassium supplements with potassium-sparing diuretics can cause dangerously high potassium levels."),
         ("epc:opioid_antagonist", "epc:opioid_agonist", "contraindicated", "Do not combine opioid antagonists like naltrexone with opioids; it blocks pain relief and causes acute withdrawal."),
         ("epc:qt_prolonging", "epc:qt_prolonging", "major", "Combining two QT-prolonging medications increases the risk of dangerous heart rhythm changes."),
@@ -1591,10 +1684,15 @@ class ONCAndCuratedDDIAdapter(DDIAdapter):
     ]
 
     _CURATED_EDGES: List[Tuple[str, str, str, str]] = [
+        ("atorvastatin", "epc:strong_cyp3a4_inhibitor", "major", "Strong CYP3A4 inhibitors like clarithromycin raise atorvastatin levels and muscle injury risk; limit atorvastatin dose or hold temporarily."),
         ("epc:factor_xa_inhibitor", "epc:nsaid", "major", "Avoid combining apixaban or rivaroxaban with NSAIDs like ibuprofen or naproxen due to bleeding risk."),
         ("epc:factor_xa_inhibitor", "epc:salicylate", "major", "Combining Factor Xa blood thinners with aspirin significantly increases bleeding risk unless specifically directed by your doctor."),
         ("epc:factor_xa_inhibitor", "epc:antiplatelet", "major", "Combining Factor Xa blood thinners with antiplatelets like clopidogrel significantly increases bleeding risk."),
         ("epc:factor_xa_inhibitor", "epc:strong_cyp3a4_inhibitor", "major", "Strong CYP3A4 inhibitors like clarithromycin raise blood thinner levels and increase bleeding risk."),
+        ("epc:factor_xa_inhibitor", "epc:vitamin_k_antagonist", "major", "Combining Factor Xa blood thinners with warfarin significantly increases bleeding risk unless specifically supervised for bridging."),
+        ("epc:factor_xa_inhibitor", "epc:factor_xa_inhibitor", "major", "Avoid taking two Factor Xa blood thinners together due to duplicate therapy and serious bleeding risk."),
+        ("epc:factor_xa_inhibitor", "epc:strong_cyp3a4_inducer", "major", "Strong CYP3A4 inducers like rifampin markedly lower apixaban and rivaroxaban levels, reducing clot protection."),
+        ("epc:vitamin_k_antagonist", "epc:strong_cyp3a4_inducer", "major", "Rifampin strongly accelerates warfarin breakdown and can drop INR sharply; close monitoring is required."),
         ("epc:vitamin_k_antagonist", "epc:nsaid", "major", "Avoid combining warfarin with NSAIDs such as ibuprofen or naproxen due to serious stomach and systemic bleeding risk."),
         ("epc:vitamin_k_antagonist", "epc:salicylate", "major", "Combining warfarin with aspirin increases serious bleeding risk; verify with your prescriber."),
         ("epc:vitamin_k_antagonist", "metronidazole", "major", "Metronidazole can sharply elevate INR and bleeding risk with warfarin; check with your pharmacist."),
@@ -1655,31 +1753,33 @@ class DDInterAdapter(DDIAdapter):
         if not self.ddinter_dir or not self.ddinter_dir.exists():
             return []
         edges: List[dict] = []
+        required_cols = {"Drug_A", "Drug_B", "Level"}
         for csv_path in sorted(self.ddinter_dir.glob("ddinter_downloads_code_*.csv")):
-            try:
-                with csv_path.open("r", encoding="utf-8", newline="") as fh:
-                    reader = csv.DictReader(fh)
-                    for row in reader:
-                        raw_a = (row.get("Drug_A") or "").strip().lower()
-                        raw_b = (row.get("Drug_B") or "").strip().lower()
-                        level = (row.get("Level") or "").strip()
-                        if level not in ("Major", "Moderate"):
-                            continue
-                        canon_a = raw_a if raw_a in known_drugs else self.brand_map.get(raw_a)
-                        canon_b = raw_b if raw_b in known_drugs else self.brand_map.get(raw_b)
-                        if not canon_a or not canon_b or canon_a == canon_b:
-                            continue
-                        # Never emit an apixaban + acetaminophen interaction
-                        if {canon_a, canon_b} == {"apixaban", "acetaminophen"}:
-                            continue
-                        sev = "major" if level == "Major" else "moderate"
-                        guidance = (
-                            f"{level} interaction reported between {canon_a} and {canon_b}; "
-                            "please consult your pharmacist before combining them."
-                        )
-                        edges.append(_normalize_ddi_edge(canon_a, canon_b, sev, guidance, "DDInter"))
-            except Exception:
-                continue
+            with csv_path.open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                fieldnames = set(reader.fieldnames or [])
+                if not required_cols.issubset(fieldnames):
+                    raise ValueError(
+                        f"Malformed DDInter CSV {csv_path.name}: missing columns {sorted(required_cols - fieldnames)}"
+                    )
+                for row in reader:
+                    raw_a = (row.get("Drug_A") or "").strip().lower()
+                    raw_b = (row.get("Drug_B") or "").strip().lower()
+                    level = (row.get("Level") or "").strip()
+                    if level not in ("Major", "Moderate"):
+                        continue
+                    canon_a = raw_a if raw_a in known_drugs else self.brand_map.get(raw_a)
+                    canon_b = raw_b if raw_b in known_drugs else self.brand_map.get(raw_b)
+                    if not canon_a or not canon_b or canon_a == canon_b:
+                        continue
+                    if frozenset({canon_a, canon_b}) in SUPPRESSED_FALSE_POSITIVE_PAIRS:
+                        continue
+                    sev = "major" if level == "Major" else "moderate"
+                    guidance = (
+                        f"{level} interaction reported between {canon_a} and {canon_b}; "
+                        "please consult your pharmacist before combining them."
+                    )
+                    edges.append(_normalize_ddi_edge(canon_a, canon_b, sev, guidance, "DDInter"))
         return edges
 
 
@@ -1752,11 +1852,35 @@ def build_poca_lasa_edges(
     drug_names: Sequence[str],
     threshold: float = 0.65,
 ) -> List[dict]:
-    """Compute build-time POCA LASA edges across canonical drug names (isolated for future 20k blocking)."""
+    """Compute build-time POCA LASA edges using phonetic-prefix + >=2 bigram blocking (M3)."""
     names = sorted({d.lower().strip() for d in drug_names if d and d.strip()})
+    phon_buckets: Dict[str, List[int]] = {}
+    bigram_postings: Dict[str, List[int]] = {}
+    for idx, name in enumerate(names):
+        pk = _phonetic_key(name)
+        if pk:
+            phon_buckets.setdefault(pk[0], []).append(idx)
+        bgs = {name[i : i + 2] for i in range(len(name) - 1)}
+        for bg in bgs:
+            bigram_postings.setdefault(bg, []).append(idx)
+
     edges: List[dict] = []
     for i, a in enumerate(names):
-        for b in names[i + 1 :]:
+        cand_counts: Dict[int, int] = {}
+        bgs_a = {a[k : k + 2] for k in range(len(a) - 1)}
+        for bg in bgs_a:
+            for j in bigram_postings.get(bg, ()):
+                if j > i:
+                    cand_counts[j] = cand_counts.get(j, 0) + 1
+        candidate_indices: Set[int] = {j for j, cnt in cand_counts.items() if cnt >= 2}
+        pk = _phonetic_key(a)
+        if pk:
+            for j in phon_buckets.get(pk[0], ()):
+                if j > i:
+                    candidate_indices.add(j)
+
+        for j in sorted(candidate_indices):
+            b = names[j]
             score = poca_similarity(a, b)
             if score >= threshold:
                 edges.append(
@@ -1932,8 +2056,9 @@ def _fetch_medlineplus_summary(rxcui: str) -> str:
     return ""
 
 
-def _enrich_drug_live(drug_name: str, drug_meta: dict, brand_to_drug: Dict[str, str]) -> None:
+def _enrich_drug_live(drug_name: str, drug_meta: dict, brand_to_drug: Dict[str, str]) -> Set[str]:
     """Optional offline-build enrichment from RxNorm, openFDA (combo-first + OTC stopword filter), and MedlinePlus."""
+    contributed_sources: Set[str] = set()
     ingredients = [p.strip() for p in re.split(r"[-/]", drug_name) if p.strip()]
     if not drug_meta.get("rxcui") or drug_meta["rxcui"] == "unknown":
         try:
@@ -1942,11 +2067,13 @@ def _enrich_drug_live(drug_name: str, drug_meta: dict, brand_to_drug: Dict[str, 
             ids = rx_data.get("idGroup", {}).get("rxnormId", [])
             if ids:
                 drug_meta["rxcui"] = ids[0]
+                contributed_sources.add("RxNorm")
         except Exception:
             pass
 
     # Query openFDA with full drug name first (fixes Bug #13 combo query), falling back to primary ingredient
     fda_results = []
+    matched_query_term = ""
     queries = [drug_name] + ([ingredients[0]] if len(ingredients) > 1 else [])
     for query_term in queries:
         q = urllib.parse.quote(query_term)
@@ -1960,6 +2087,8 @@ def _enrich_drug_live(drug_name: str, drug_meta: dict, brand_to_drug: Dict[str, 
                 fda_data = _fetch_json(url)
                 fda_results = fda_data.get("results", [])
                 if fda_results:
+                    matched_query_term = query_term
+                    contributed_sources.add("openFDA")
                     break
             except Exception:
                 continue
@@ -1968,20 +2097,22 @@ def _enrich_drug_live(drug_name: str, drug_meta: dict, brand_to_drug: Dict[str, 
 
     fda_warning = ""
     added_brands = 0
+    allow_brand_ingest = matched_query_term.lower().strip() == drug_name.lower().strip()
     for rec in fda_results:
-        for bn in rec.get("openfda", {}).get("brand_name", []):
-            clean_bn = bn.strip().lower()
-            if (
-                clean_bn
-                and clean_bn != drug_name.lower()
-                and not _is_generic_otc_brand(clean_bn)
-                and len(clean_bn.split()) <= 2
-                and re.fullmatch(r"[a-z][a-z\s-]{2,24}", clean_bn)
-                and clean_bn not in brand_to_drug
-                and added_brands < 3
-            ):
-                brand_to_drug[clean_bn] = drug_name.lower()
-                added_brands += 1
+        if allow_brand_ingest:
+            for bn in rec.get("openfda", {}).get("brand_name", []):
+                clean_bn = bn.strip().lower()
+                if (
+                    clean_bn
+                    and clean_bn != drug_name.lower()
+                    and not _is_generic_otc_brand(clean_bn)
+                    and len(clean_bn.split()) <= 2
+                    and re.fullmatch(r"[a-z][a-z\s-]{2,24}", clean_bn)
+                    and clean_bn not in brand_to_drug
+                    and added_brands < 3
+                ):
+                    brand_to_drug[clean_bn] = drug_name.lower()
+                    added_brands += 1
         if not fda_warning:
             for field in (
                 "spl_medguide",
@@ -1999,11 +2130,14 @@ def _enrich_drug_live(drug_name: str, drug_meta: dict, brand_to_drug: Dict[str, 
 
     if not drug_meta.get("warning"):
         medline_warning = _fetch_medlineplus_summary(drug_meta.get("rxcui", ""))
+        if medline_warning:
+            contributed_sources.add("MedlinePlus")
         drug_meta["warning"] = (
             medline_warning
             or fda_warning
             or "Follow prescriber instructions and consult your pharmacist with any questions."
         )
+    return contributed_sources
 
 
 # ---------------------------------------------------------------------------
@@ -2011,7 +2145,8 @@ def _enrich_drug_live(drug_name: str, drug_meta: dict, brand_to_drug: Dict[str, 
 # ---------------------------------------------------------------------------
 
 def validate_kg(kg_dict: dict) -> None:
-    """Validate counts, referential integrity, and clinical safety invariants before writing artifact."""
+    """Validate schema, counts, referential integrity, and clinical safety invariants before writing artifact."""
+    validate_kg_schema(kg_dict)
     nodes = kg_dict.get("nodes", {})
     edges = kg_dict.get("edges", {})
 
@@ -2019,7 +2154,6 @@ def validate_kg(kg_dict: dict) -> None:
     brands = nodes.get("brands", [])
     pharm_classes = nodes.get("pharm_classes", {})
     allergy_groups = nodes.get("allergy_groups", {})
-    layman_terms = nodes.get("layman_terms", {})
 
     interacts_with = edges.get("interacts_with", [])
     lasa_risk = edges.get("lasa_risk", [])
@@ -2038,43 +2172,35 @@ def validate_kg(kg_dict: dict) -> None:
     if len(lasa_risk) < 50:
         raise ValueError(f"KG validation failed: expected >= 50 lasa_risk edges, got {len(lasa_risk)}")
 
-    # 2. Referential integrity
-    brand_set = set(brands)
-    for b, d in edges.get("tradename_of", []):
-        if b not in brand_set or d not in drugs:
-            raise ValueError(f"Invalid tradename_of edge: ({b}, {d})")
-    for combo, ing in edges.get("contains_ingredient", []):
-        if combo not in drugs or ing not in drugs:
-            raise ValueError(f"Invalid contains_ingredient edge: ({combo}, {ing})")
-    for d, cid in edges.get("has_class", []):
-        if d not in drugs or cid not in pharm_classes:
-            raise ValueError(f"Invalid has_class edge: ({d}, {cid})")
-    for d, gid in edges.get("in_allergy_group", []):
-        if d not in drugs or gid not in allergy_groups:
-            raise ValueError(f"Invalid in_allergy_group edge: ({d}, {gid})")
-    for phrase, cid in edges.get("layman_maps_to_class", []):
-        if phrase not in layman_terms or cid not in pharm_classes:
-            raise ValueError(f"Invalid layman_maps_to_class edge: ({phrase}, {cid})")
-
-    # 3. Clinical invariants
-    kg = PharmacyKG.from_dict(kg_dict)
+    # 2. Clinical invariants
+    kg = PharmacyKG.from_dict(kg_dict, validate=False)
     checks = [
         (kg.canonicalize("Eliquis") == "apixaban", "Eliquis must canonicalize to apixaban"),
         (kg.canonicalize("Augmentin") == "amoxicillin-clavulanate", "Augmentin must canonicalize to amoxicillin-clavulanate"),
+        (kg.canonicalize("Toprol XL") == "metoprolol", "Toprol XL must canonicalize to metoprolol"),
+        (kg.canonicalize("paxil") is None, "warning-only LASA term paxil must NOT canonicalize"),
         (kg.check_allergy_conflict("Amoxicillin", "ampicillin") is not None, "Amoxicillin allergy must conflict with ampicillin"),
         (kg.check_allergy_conflict("Penicillin", "amoxicillin-clavulanate") is not None, "Penicillin allergy must conflict with amoxicillin-clavulanate"),
+        (kg.check_allergy_conflict("Morphine", "acetaminophen-hydrocodone") is not None, "Morphine/opioid allergy must conflict with acetaminophen-hydrocodone"),
         (kg.check_allergy_conflict("Ibuprofen", "celecoxib") is not None, "Ibuprofen allergy must conflict with celecoxib"),
         (kg.check_allergy_conflict("Sulfa", "morphine sulfate") is None, "Sulfa allergy must NOT conflict with morphine sulfate"),
         (kg.check_allergy_conflict("Sulfa", "albuterol sulfate") is None, "Sulfa allergy must NOT conflict with albuterol sulfate"),
         (kg.check_allergy_conflict("Sulfa", "glipizide") is None, "Sulfa allergy must NOT conflict with glipizide"),
         (kg.check_allergy_conflict("Sulfa", "sulfamethoxazole") is not None, "Sulfa allergy must conflict with sulfamethoxazole"),
         (kg.check_interaction("apixaban", "ibuprofen") is not None, "apixaban + ibuprofen must have a DDI edge"),
+        (kg.check_interaction("apixaban", "rifampin") is not None, "apixaban + rifampin must have a DDI edge"),
+        (kg.check_interaction("apixaban", "warfarin") is not None, "apixaban + warfarin must have a DDI edge"),
         (kg.check_interaction("prednisone", "ibuprofen") is not None, "prednisone + ibuprofen must have a DDI edge"),
+        (kg.check_interaction("pravastatin", "clarithromycin") is None, "pravastatin + clarithromycin must NOT falsely trigger CYP3A4 statin DDI"),
+        (kg.check_interaction("simvastatin", "clarithromycin") is not None, "simvastatin + clarithromycin must trigger CYP3A4 DDI"),
         (kg.check_interaction("apixaban", "acetaminophen") is None, "apixaban + acetaminophen must NOT have a DDI edge"),
         (kg.is_lasa_pair("hydralazine", "hydroxyzine") is True, "hydralazine/hydroxyzine must be a LASA pair"),
         (kg.is_lasa_pair("celecoxib", "citalopram") is True, "celecoxib/citalopram must be a LASA pair"),
-        (kg.get_drug_meta("oxycodone").get("dea_schedule") == "C-II", "oxycodone must be DEA C-II"),
-        (kg.get_drug_meta("morphine sulfate").get("dea_schedule") == "C-II", "morphine sulfate must be DEA C-II"),
+        (kg.get_schedule_status("oxycodone") == "C-II", "oxycodone must be DEA C-II"),
+        (kg.get_schedule_status("oxycodone HCl") == "C-II", "oxycodone HCl must resolve to DEA C-II"),
+        (kg.get_schedule_status("morphine sulfate") == "C-II", "morphine sulfate must be DEA C-II"),
+        (kg.get_schedule_status("apixaban") == "UNSCHEDULED", "apixaban must be UNSCHEDULED"),
+        (kg.get_schedule_status("blorpril") == "UNKNOWN", "unknown drug must fail closed to UNKNOWN"),
     ]
     for ok, msg in checks:
         if not ok:
@@ -2085,6 +2211,10 @@ def validate_kg(kg_dict: dict) -> None:
 # Main Compiler Entry Point
 # ---------------------------------------------------------------------------
 
+_DDI_SEVERITY_ORDER = {"contraindicated": 3, "major": 2, "moderate": 1}
+_CURATED_DDI_SOURCES = frozenset({"ONC-DDI", "FDA-CURATED"})
+
+
 def build_kg(
     output_path: Optional[Path] = None,
     fetch_live: bool = False,
@@ -2093,23 +2223,37 @@ def build_kg(
     """Compile, validate, and write data/pharmacy_kg.json (v1.0)."""
     out_path = Path(output_path) if output_path is not None else (DATA_DIR / "pharmacy_kg.json")
 
-    # Step A: Drugs
-    drugs: Dict[str, dict] = {
-        k.lower().strip(): dict(v) for k, v in SEED_DRUGS.items()
-    }
+    # Step A: Drugs (closed dea_schedule enum + phonetic_status tracking)
+    drugs: Dict[str, dict] = {}
+    for k, v in SEED_DRUGS.items():
+        d_low = k.lower().strip()
+        meta = dict(v)
+        if meta.get("dea_schedule") is None:
+            meta["dea_schedule"] = "UNSCHEDULED"
+        pstatus = meta.get("phonetic_status")
+        if pstatus not in VALID_PHONETIC_STATUSES:
+            meta["phonetic_status"] = "prefer_phonetic" if meta.get("prefer_phonetic") else "unreviewed"
+        drugs[d_low] = meta
 
-    # Step B: Brands (with optional live RxNorm/openFDA/MedlinePlus enrichment)
+    # Step B: Brands & Brand ProductSpecs (with optional live enrichment)
     brand_to_drug: Dict[str, str] = {
         b.lower().strip(): d.lower().strip()
         for b, d in CURATED_BRANDS.items()
         if d.lower().strip() in drugs
     }
+    live_sources: Set[str] = set()
     if fetch_live:
         for drug_name, drug_meta in drugs.items():
-            _enrich_drug_live(drug_name, drug_meta, brand_to_drug)
+            live_sources.update(_enrich_drug_live(drug_name, drug_meta, brand_to_drug))
 
     brands = sorted(brand_to_drug.keys())
+    brand_set = set(brands)
     tradename_of = [[b, brand_to_drug[b]] for b in brands]
+    brand_specs: Dict[str, dict] = {
+        b.lower().strip(): dict(spec)
+        for b, spec in CURATED_BRAND_SPECS.items()
+        if b.lower().strip() in brand_set and str(spec.get("ingredient", "")).lower().strip() in drugs
+    }
 
     # Combination ingredients
     contains_ingredient = [
@@ -2145,20 +2289,52 @@ def build_kg(
             if d_low in drugs:
                 in_allergy_group.append([d_low, g_low])
 
-    # Step E: DDI Edges via pluggable adapters (curated edges take precedence over DDInter)
+    # Step E: DDI Edges merged across adapters by highest severity + conflict provenance (H9)
     known_drugs = set(drugs.keys())
     known_classes = set(pharm_classes.keys())
     adapters: List[DDIAdapter] = [
         ONCAndCuratedDDIAdapter(),
         DDInterAdapter(ddinter_dir=ddinter_dir, brand_map=brand_to_drug),
     ]
-    ddi_by_pair: Dict[Tuple[str, str], dict] = {}
+    raw_edges_by_pair: Dict[Tuple[str, str], List[dict]] = {}
     for adapter in adapters:
         for edge in adapter.load_edges(known_drugs, known_classes):
             pair = (edge["a"], edge["b"])
-            if pair not in ddi_by_pair:
-                ddi_by_pair[pair] = edge
-    interacts_with = [ddi_by_pair[k] for k in sorted(ddi_by_pair.keys())]
+            raw_edges_by_pair.setdefault(pair, []).append(edge)
+
+    interacts_with: List[dict] = []
+    active_ddi_sources: Set[str] = set()
+    for pair in sorted(raw_edges_by_pair.keys()):
+        contributing = raw_edges_by_pair[pair]
+        ev_sources: List[str] = []
+        for e in contributing:
+            src = e["source"]
+            if src not in ev_sources:
+                ev_sources.append(src)
+            active_ddi_sources.add(src)
+        severities = {e["severity"] for e in contributing}
+        has_conflict = len(severities) > 1
+        max_sev_edge = max(contributing, key=lambda e: _DDI_SEVERITY_ORDER.get(e["severity"], 0))
+        curated_edges = [e for e in contributing if e["source"] in _CURATED_DDI_SOURCES]
+        if curated_edges:
+            guidance_edge = max(
+                curated_edges,
+                key=lambda e: (1 if e["source"] == "ONC-DDI" else 0, _DDI_SEVERITY_ORDER.get(e["severity"], 0)),
+            )
+        else:
+            guidance_edge = max_sev_edge
+
+        merged_edge = {
+            "a": pair[0],
+            "b": pair[1],
+            "level": max_sev_edge["level"],
+            "severity": max_sev_edge["severity"],
+            "guidance": guidance_edge["guidance"],
+            "source": guidance_edge["source"],
+            "evidence_sources": ev_sources,
+            "has_source_conflict": has_conflict,
+        }
+        interacts_with.append(merged_edge)
 
     # Step F: LASA Edges (50 ISMP + brand-to-generic propagation + precomputed POCA >= 0.65)
     lasa_by_pair: Dict[Tuple[str, str], dict] = {}
@@ -2201,6 +2377,14 @@ def build_kg(
         _put_lasa(edge["a"], edge["b"], edge["source"], edge["score"], edge["risk"])
 
     lasa_risk = [lasa_by_pair[k] for k in sorted(lasa_by_pair.keys())]
+    warning_only_lasa_terms = sorted(
+        {
+            ep
+            for edge in lasa_risk
+            for ep in (edge["a"], edge["b"])
+            if ep not in drugs and ep not in brand_set
+        }
+    )
 
     # Step G: Layman Terms
     layman_terms: Dict[str, dict] = {}
@@ -2213,22 +2397,27 @@ def build_kg(
             if c_low in pharm_classes:
                 layman_maps_to_class.append([p_low, c_low])
 
+    # Dynamic provenance sources (H9): only include sources that actually ran and contributed
+    dynamic_sources: List[str] = ["Curated-Seed"]
+    for src in ("ONC-DDI", "FDA-CURATED", "DDInter"):
+        if src in active_ddi_sources:
+            dynamic_sources.append(src)
+    if lasa_risk:
+        dynamic_sources.append("ISMP-POCA")
+    for src in ("RxNorm", "openFDA", "MedlinePlus"):
+        if src in live_sources:
+            dynamic_sources.append(src)
+
     kg_dict = {
         "schema_version": "1.0",
         "scale_profile": "hackathon_top80",
         "built_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "sources": [
-            "RxNorm",
-            "RxClass-MED-RT/ATC",
-            "openFDA",
-            "MedlinePlus",
-            "ONC-DDI",
-            "DDInter",
-            "ISMP-POCA",
-        ],
+        "sources": dynamic_sources,
         "nodes": {
             "drugs": drugs,
             "brands": brands,
+            "brand_specs": brand_specs,
+            "warning_only_lasa_terms": warning_only_lasa_terms,
             "pharm_classes": pharm_classes,
             "allergy_groups": allergy_groups,
             "layman_terms": layman_terms,

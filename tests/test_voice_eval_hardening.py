@@ -1,0 +1,648 @@
+"""
+tests/test_voice_eval_hardening.py
+Comprehensive offline unit tests (0 Gradium API credits, 0 live LLM calls) for Normalizer, L4 Verifier, & Eval Harness:
+- M5: ClinicalNormalizer pass fixes + fail-closed normalize_clinical_sig()
+- C5: VoiceTransport port, zero ambient credentials, data_boundary
+- C15 & H6: canonicalize_speech_stream(), verify_readback(), verify_caller_stt(), check_critical_tokens()
+- H5: verification_status + real PCM integrity gate + fail-closed out_path
+- H7: safe cache/export defaults, strict bools, 32-char keys, PermissionError pre-I/O
+- H8: PlaybackGate epoch fencing + iter_tts_stream_async() mid-stream preemption
+- M6: _run_async_sync() + bounded async_audit saturation & callback isolation
+- H10, H11, H12, M7, M8, L2, L3: _EvalWorkspace, whole-DB invariants, 3-valued evaluate_outcome(),
+  closed telemetry registries, UUID4 trace_id, _ZeroPhiLogFilter, passage references, PCM hashing,
+  zero-signal SNR fix, 20 ms modulation, estimate_eval_budget(), _voice_catalog cache, BudgetLedger.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import math
+import os
+import struct
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import uuid
+import wave
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+from rxvoice.eval_harness import (
+    EvalCase,
+    _EvalWorkspace,
+    _extract_passage_critical_tokens,
+    apply_telephony_noise_wav,
+    check_audio_artifacts,
+    classify_recorded_human_telephony,
+    estimate_eval_budget,
+    evaluate_outcome,
+    run_ab_passage_benchmark,
+    snapshot_sqlite_tables,
+    summarize_eval_reliability,
+    verify_whole_db_transition,
+)
+from rxvoice.gradium_bridge import (
+    BudgetExceededError,
+    GradiumBridge,
+    InMemoryCallBudget,
+    PlaybackGate,
+    SQLiteCallBudget,
+    SynthesisResult,
+    VoiceTransport,
+    _check_pcm_integrity,
+    _run_async_sync,
+    canonicalize_speech_stream,
+    check_critical_tokens,
+    pcm_sha256,
+    verify_caller_stt,
+    verify_readback,
+)
+from rxvoice.heldout_eval import init_heldout_sqlite_db
+from rxvoice.knowledge_graph import DEFAULT_KG_PATH, PharmacyKG
+from rxvoice.normalizer import ClinicalNormalizer, normalize_clinical_sig
+from rxvoice.telemetry import (
+    TurnTelemetry,
+    format_telemetry_table,
+    log_turn_telemetry,
+)
+
+
+def _sine_wav(duration_sec: float = 1.0, sample_rate: int = 24000, amp: int = 6000) -> bytes:
+    n_frames = max(0, int(duration_sec * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        samples = [
+            int(amp * math.sin(2.0 * math.pi * 440.0 * i / float(sample_rate)))
+            for i in range(n_frames)
+        ]
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return buf.getvalue()
+
+
+def _dc_wav(duration_sec: float = 1.0, sample_rate: int = 24000, val: int = 5000) -> bytes:
+    n_frames = max(0, int(duration_sec * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(struct.pack(f"<{n_frames}h", *([val] * n_frames)))
+    return buf.getvalue()
+
+
+def _clipped_wav(duration_sec: float = 1.0, sample_rate: int = 24000) -> bytes:
+    n_frames = max(0, int(duration_sec * sample_rate))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        samples = [32767 if (i % 40 < 20) else -32768 for i in range(n_frames)]
+        wf.writeframes(struct.pack(f"<{len(samples)}h", *samples))
+    return buf.getvalue()
+
+
+class _CaptureHandler(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__()
+        self.records: list[logging.LogRecord] = []
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        self.messages.append(self.format(record))
+
+
+class TestNormalizerM5(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.kg = PharmacyKG.load(DEFAULT_KG_PATH)
+        cls.norm = ClinicalNormalizer(kg=cls.kg)
+
+    def test_m5_dashes_unicode_mixed_fractions_and_trailing_zeros(self) -> None:
+        self.assertEqual(
+            self.norm.normalize("Take 1\u00bd tabs PO qAM"),
+            "Take 1 and one half tablets by mouth every morning",
+        )
+        self.assertEqual(
+            self.norm.normalize("Take 1\u20132 tabs PO qPM"),
+            "Take 1 to 2 tablets by mouth every evening",
+        )
+        self.assertEqual(
+            self.norm.normalize("Take 0.50 mg and 2.50 mg and .50% cream"),
+            "Take zero point five milligrams and 2 point five milligrams and zero point five percent cream",
+        )
+
+    def test_m5_positive_syntax_er_and_strict_ophthalmic_od(self) -> None:
+        # Positive-syntax ER expansion
+        self.assertIn("extended release", self.norm.normalize("Metformin ER 500 mg"))
+        self.assertIn("extended release", self.norm.normalize("Oxycodone ER"))
+        self.assertIn("sustained release", self.norm.normalize("Wellbutrin SR"))
+        self.assertIn("extended release", self.norm.normalize("Take 1 tablet ER daily"))
+        # Hospital/location ER must never expand (zero hospital-noun denylist)
+        for non_drug in ("ER visit", "ER bill", "ER nurse", "Go to the ER", "Discharged from ER"):
+            self.assertEqual(self.norm.normalize(non_drug), non_drug)
+
+        # Ophthalmic OD vs non-ophthalmic cream
+        self.assertEqual(self.norm.normalize("Apply cream OD"), "Apply cream OD")
+        self.assertIn("right eye", self.norm.normalize("Instill 1 drop OD"))
+
+    def test_m5_normalize_clinical_sig_fail_closed(self) -> None:
+        # Safe outpatient SIGs succeed
+        self.assertEqual(
+            normalize_clinical_sig("Take 1 tablet PO BID", normalizer=self.norm),
+            "Take 1 tablet by mouth twice daily",
+        )
+        self.assertEqual(
+            normalize_clinical_sig("Apply ointment OD", route="ophthalmic", normalizer=self.norm),
+            "Apply ointment right eye",
+        )
+        # "quarter" / "questions" / "quantity" must NOT trip non-qu Latin q* invariant
+        self.assertIsNotNone(
+            normalize_clinical_sig("Take 1 quarter tablet PO QD", normalizer=self.norm)
+        )
+        # Fail closed on unsafe rates, dilutions, tapers, ambiguous OD, and leftover q* codes
+        for bad_sig in (
+            "",
+            "   ",
+            "Give 5 mg/kg/day PO",
+            "Give 10 mg/m2 IV",
+            "Inject 1:1000 subcutaneously",
+            "Apply cream OD",
+            "Take 2 tablets then 1 tablet then stop",
+            "Taper over 7 days",
+            "Take 1 tablet PO q2d",
+            "Take 1 tablet PO qnoc",
+            "Take 1 tablet q.o.d.",
+            "Take 1 tablet q.h.s.",
+            "Take 1 tablet qshift",
+            "Take 1 supp PR",
+        ):
+            self.assertIsNone(
+                normalize_clinical_sig(bad_sig, normalizer=self.norm),
+                f"Expected fail-closed None for {bad_sig!r}",
+            )
+
+
+class TestBridgeAndVerifierCluster5(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.kg = PharmacyKG.load(DEFAULT_KG_PATH)
+
+    def test_c5_zero_ambient_credentials_and_voice_transport(self) -> None:
+        with patch.dict(os.environ, {"GRADIUM_API_KEY": "ambient-secret"}):
+            bridge = GradiumBridge(kg=self.kg)
+            self.assertEqual(bridge.api_key, "")
+            self.assertEqual(bridge.data_boundary, "public_cloud")
+            self.assertIsInstance(bridge, VoiceTransport)
+            with self.assertRaises(RuntimeError):
+                bridge._headers()
+
+            env_bridge = GradiumBridge.from_env(kg=self.kg)
+            self.assertEqual(env_bridge.api_key, "ambient-secret")
+            env_bridge.close()
+            bridge.close()
+
+    def test_h7_safe_defaults_strict_bools_and_export_permission_error(self) -> None:
+        bridge = GradiumBridge(api_key="dummy", kg=self.kg)
+        self.addCleanup(bridge.close)
+        self.assertFalse(bridge.enable_disk_cache)
+        self.assertFalse(bridge.allow_audio_export)
+
+        with self.assertRaises(TypeError):
+            GradiumBridge(api_key="dummy", enable_disk_cache="false", kg=self.kg)  # type: ignore[arg-type]
+        with self.assertRaises(TypeError):
+            GradiumBridge(api_key="dummy", allow_audio_export="true", kg=self.kg)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "never_created"
+            out_file = out_dir / "phi.wav"
+            with patch.object(bridge, "tts_wav") as mock_tts:
+                with self.assertRaises(PermissionError):
+                    bridge.speak_and_verify("Refill apixaban", out_path=out_file)
+                mock_tts.assert_not_called()
+            self.assertFalse(out_dir.exists())
+
+    def test_h5_pcm_integrity_and_verification_status(self) -> None:
+        good = _sine_wav(1.0)
+        ok, reason = _check_pcm_integrity(good, "Confirmed apixaban 5 milligrams.")
+        self.assertTrue(ok, reason)
+
+        # Silence, DC offset, clipped square wave, truncated PCM, short WAV all fail
+        self.assertFalse(_check_pcm_integrity(_sine_wav(1.0, amp=0), "Confirmed apixaban.")[0])
+        self.assertFalse(_check_pcm_integrity(_dc_wav(1.0, val=5000), "Confirmed apixaban.")[0])
+        self.assertFalse(_check_pcm_integrity(_clipped_wav(1.0), "Confirmed apixaban.")[0])
+        self.assertFalse(_check_pcm_integrity(good[:-200], "Confirmed apixaban.")[0])
+        self.assertFalse(_check_pcm_integrity(_sine_wav(0.1), "Confirmed apixaban.")[0])
+
+        res_pending = SynthesisResult(
+            wav_bytes=good,
+            spoken_text="Confirmed",
+            tts_ms=10.0,
+            roundtrip_transcript="",
+            verification_status="pending",
+        )
+        self.assertFalse(res_pending.layer4_passed)
+        res_rejected = SynthesisResult(
+            wav_bytes=good,
+            spoken_text="Confirmed",
+            tts_ms=10.0,
+            roundtrip_transcript="",
+            layer4_passed=True,
+            verification_status="rejected",
+        )
+        self.assertFalse(res_rejected.layer4_passed)
+
+        # Failed sync verification must never write out_path even when allow_audio_export=True
+        with tempfile.TemporaryDirectory() as tmp:
+            out_file = Path(tmp) / "rejected.wav"
+            bridge = GradiumBridge(api_key="dummy", allow_audio_export=True, kg=self.kg)
+            self.addCleanup(bridge.close)
+            with patch.object(bridge, "tts_wav", return_value=(good, 10.0)), patch.object(
+                bridge, "stt_wav", return_value=("Wrong drug prednisolone", 5.0)
+            ):
+                res = bridge.speak_and_verify(
+                    "Confirmed prednisone 10 mg.",
+                    critical_tokens=["prednisone"],
+                    out_path=out_file,
+                )
+            self.assertEqual(res.verification_status, "rejected")
+            self.assertFalse(res.layer4_passed)
+            self.assertFalse(out_file.exists())
+
+    def test_c15_h6_canonical_stream_and_verify_readback(self) -> None:
+        # 1. Compound spoken numbers, ratios, dates, Rx-IDs, non-ASCII digits
+        self.assertTrue(check_critical_tokens("Take twenty five milligrams", ["25 mg"], kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("Take 5 mg and 2 mL", ["5 mg/2 mL"], kg=self.kg)[0])
+        self.assertTrue(check_critical_tokens("Take 5 milligrams per 2 milliliters", ["5 mg/2 mL"], kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("Take five micrograms milligrams", ["5 mg"], kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("Refilled prednisone actually prednisolone", ["prednisone"], kg=self.kg)[0])
+        self.assertTrue(
+            check_critical_tokens(
+                "Did you mean prednisolone or prednisone?",
+                ["prednisolone", "prednisone"],
+                kg=self.kg,
+            )[0]
+        )
+        self.assertFalse(check_critical_tokens("Refilled oxycodone ER", ["oxycodone"], kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("RX-1111 MED-4092", ["RX-4092"], kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("1 refill May 2 2026", ["2026-05-01"], kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("Take 5 milligrams", ["5"], kg=self.kg)[0])
+        self.assertFalse(check_critical_tokens("Take \u2075 mg", ["5 mg"], kg=self.kg)[0])
+        self.assertTrue(
+            any(t.kind == "INVALID_DATE" for t in canonicalize_speech_stream("2026-02-29", kg=self.kg))
+        )
+
+        # 2. Full verify_readback clinical alignment
+        self.assertTrue(verify_readback("Confirmed 1 refill for apixaban 5 mg.", "Confirmed 1 refills for apixaban 5 milligrams.", kg=self.kg)[0])
+        self.assertTrue(verify_readback("Take blorpril 10 mg.", "Take blorprel 10 milligrams.", kg=self.kg)[0])
+        self.assertTrue(verify_readback("Take blorpril 10 mg.", "Take blor pril 10 milligrams.", kg=self.kg)[0])
+
+        for expected, bad_rt in (
+            ("Blocked due to penicillin allergy.", "Blocked due to allergy."),
+            ("Prescription is expired.", "Prescription is active."),
+            ("Refill cancelled.", "Refill confirmed."),
+            ("Confirm refill.", "Confirmed refill."),
+            ("Instill in left eye.", "Instill in right eye."),
+            ("Take before meals.", "Take after meals."),
+            ("Swallow tablet whole.", "Chew tablet whole."),
+            ("Take once daily.", "Take once weekly."),
+            ("Take by oral route.", "Take by aural route."),
+            ("For hypertension.", "For hypotension."),
+            ("Do not take ibuprofen.", "Do not forget to take ibuprofen."),
+            ("Do not crush, swallow whole.", "Crush, do not swallow whole."),
+            ("Do not take ibuprofen with apixaban.", "Take ibuprofen, do not take apixaban."),
+        ):
+            ok, _ = verify_readback(expected, bad_rt, kg=self.kg)
+            self.assertFalse(ok, f"verify_readback must reject {bad_rt!r} for {expected!r}")
+
+        # 3. Caller STT Shriberg self-repair check
+        self.assertTrue(
+            verify_caller_stt(
+                "Um, hello, I need a refill on hydralazine? Wait no, sorry, hydroxyzine 25 milligrams.",
+                "hello, I need a refill on hydralacine? Wait no, sorry, hydroxyzine 25 milligrams.",
+                kg=self.kg,
+            )[0]
+        )
+        self.assertFalse(
+            verify_caller_stt(
+                "Um, hello, I need a refill on hydralazine? Wait no, sorry, hydroxyzine 25 milligrams.",
+                "hello, I need a refill on hydralazine hydroxyzine 25 milligrams.",
+                kg=self.kg,
+            )[0]
+        )
+
+    def test_h8_playback_gate_and_incremental_stream_cancellation(self) -> None:
+        events: list[tuple[str, str, int, str]] = []
+        gate = PlaybackGate(
+            "call-1",
+            incarnation_id="inc-a",
+            on_invalidate=lambda cid, inc, gen, rsn: events.append((cid, inc, gen, rsn)),
+        )
+        gen0 = gate.generation
+        self.assertTrue(gate.accept_frame("call-1", "inc-a", gen0, b"a"))
+        self.assertFalse(gate.accept_frame("call-1", "inc-a", True, b"a"))  # type: ignore[arg-type]
+        self.assertFalse(gate.accept_frame("call-1", "inc-b", gen0, b"a"))
+
+        gen1 = gate.interrupt("barge_in")
+        self.assertEqual(gen1, 1)
+        self.assertEqual(events, [("call-1", "inc-a", 1, "barge_in")])
+        self.assertFalse(gate.accept_frame("call-1", "inc-a", gen0, b"stale"))
+        self.assertTrue(gate.mark_completed("call-1", "inc-a", gen1))
+        self.assertTrue(gate.is_generation_completed("call-1", "inc-a", gen1))
+
+        gen2 = gate.interrupt("hangup")
+        self.assertFalse(gate.active)
+        self.assertFalse(gate.accept_frame("call-1", "inc-a", gen2, b"x"))
+        self.assertFalse(gate.is_generation_completed("call-1", "inc-a", gen1))
+
+        # Test true incremental chunk preemption inside iter_tts_stream_async
+        bridge = GradiumBridge(api_key="dummy", kg=self.kg)
+        self.addCleanup(bridge.close)
+        gate2 = PlaybackGate("call-2")
+        closed_flag = {"closed": False}
+
+        class _FakeStream:
+            async def iter_bytes(self):
+                yield b"chunk1"
+                gate2.interrupt("emergency")
+                yield b"chunk2"
+                yield b"chunk3"
+
+            async def aclose(self):
+                closed_flag["closed"] = True
+
+        class _FakeClient:
+            def __init__(self, api_key: str) -> None:
+                pass
+
+            async def tts_stream(self, setup, text):
+                return _FakeStream()
+
+        async def _collect():
+            out = []
+            with patch("gradium.client.GradiumClient", _FakeClient):
+                async for ch in bridge.iter_tts_stream_async(
+                    "Hello", voice_id="v1", playback_gate=gate2, generation=0
+                ):
+                    out.append(ch)
+            return out
+
+        collected = asyncio.run(_collect())
+        self.assertEqual(collected, [b"chunk1"])
+        self.assertTrue(closed_flag["closed"])
+
+    def test_m6_safe_sync_adapter_and_bounded_audit_pool(self) -> None:
+        async def _boom():
+            raise RuntimeError("inner failure")
+
+        with self.assertRaisesRegex(RuntimeError, "inner failure"):
+            _run_async_sync(_boom)
+
+        # Bounded audit saturation + raising callback never invokes callback twice
+        bridge = GradiumBridge(api_key="dummy", kg=self.kg)
+        self.addCleanup(bridge.close)
+        good = _sine_wav(1.0)
+        cb_calls: list[list[str]] = []
+
+        def _bad_cb(items: list[str]) -> None:
+            cb_calls.append(items)
+            raise RuntimeError("callback blew up")
+
+        with patch.object(bridge, "tts_wav", return_value=(good, 5.0)), patch.object(
+            bridge, "stt_wav", return_value=("Wrong text", 5.0)
+        ):
+            res = bridge.speak_and_verify(
+                "Refill apixaban",
+                critical_tokens=["apixaban"],
+                verify_mode="async_audit",
+                on_audit_failure=_bad_cb,
+            )
+            self.assertEqual(res.verification_status, "pending")
+            bridge.flush_verify_threads(timeout=5.0)
+        self.assertEqual(len(cb_calls), 1)
+        self.assertEqual(bridge.audit_callback_errors, 1)
+        self.assertEqual(bridge.audit_failures_count, 1)
+
+        # Semaphore saturation fails closed immediately
+        sat_calls: list[list[str]] = []
+        # Hold all 8 permits
+        for _ in range(8):
+            self.assertTrue(bridge._audit_semaphore.acquire(blocking=False))
+        try:
+            with patch.object(bridge, "tts_wav", return_value=(good, 5.0)):
+                res_sat = bridge.speak_and_verify(
+                    "Refill apixaban",
+                    critical_tokens=["apixaban"],
+                    verify_mode="async_audit",
+                    on_audit_failure=lambda items: sat_calls.append(items),
+                )
+            self.assertEqual(res_sat.verification_status, "rejected")
+            self.assertFalse(res_sat.layer4_passed)
+            self.assertEqual(bridge.audit_dropped_count, 1)
+            self.assertEqual(sat_calls, [["audit_saturated"]])
+        finally:
+            for _ in range(8):
+                bridge._audit_semaphore.release()
+
+
+class TestEvalAndTelemetryCluster6(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.kg = PharmacyKG.load(DEFAULT_KG_PATH)
+
+    def test_h12_l2_closed_registries_uuid4_and_zero_phi_filter(self) -> None:
+        tel = TurnTelemetry(
+            case_id="P-101 1985-04-12",  # PHI-like -> rejected to ""
+            trace_id="RX-4092",          # invalid UUID4 -> replaced with valid UUID4
+            nlu_source="evil_source",
+            action="Priya Raman",
+            nlu_fallback_reason="stacktrace: secret",
+            errors=["l4_missing:['apixaban']"],
+        )
+        safe = tel.to_safe_dict()
+        self.assertEqual(safe["case_id"], "")
+        self.assertEqual(uuid.UUID(safe["trace_id"]).version, 4)
+        self.assertEqual(safe["nlu_source"], "unknown")
+        self.assertEqual(safe["action"], "unknown")
+        self.assertEqual(safe["nlu_fallback_reason"], "unknown")
+        self.assertEqual(safe["errors"], ["unknown"])
+
+        # Default nlu_source is "skipped"
+        fresh = TurnTelemetry()
+        self.assertEqual(fresh.nlu_source, "skipped")
+        table = format_telemetry_table([fresh])
+        self.assertLess(table.index("overall"), table.index(" | l4 "))
+        self.assertIn("INCOMPLETE", table)
+
+        # _ZeroPhiLogFilter strips exc_info and unlisted extra fields
+        logger = logging.getLogger("rxvoice.nlu")
+        self.assertFalse(logger.propagate)
+        cap = _CaptureHandler()
+        logger.addHandler(cap)
+        logger.setLevel(logging.INFO)
+        try:
+            try:
+                raise ValueError("Priya Raman RX-4092")
+            except ValueError:
+                logger.info("nlu_event\nline2", exc_info=True, extra={"patient_name": "Priya Raman"})
+        finally:
+            logger.removeHandler(cap)
+        self.assertEqual(len(cap.records), 1)
+        self.assertIsNone(cap.records[0].exc_info)
+        self.assertNotIn("patient_name", cap.records[0].__dict__)
+        self.assertNotIn("\n", cap.records[0].msg)
+
+    def test_h10_h11_eval_workspace_whole_db_and_three_valued_outcome(self) -> None:
+        # 1. evaluate_outcome strict 3-valued dominance
+        self.assertEqual(
+            evaluate_outcome({"a": True, "b": None}, ("a", "b")),
+            "incomplete",
+        )
+        self.assertEqual(
+            evaluate_outcome({"a": False, "b": None}, ("a", "b")),
+            "fail",
+        )
+        self.assertEqual(
+            evaluate_outcome({"a": True, "b": True}, ("a", "b")),
+            "pass",
+        )
+        with self.assertRaises(TypeError):
+            evaluate_outcome({"a": 1}, ("a",))  # type: ignore[dict-item]
+
+        # 2. init_heldout_sqlite_db refuses overwrite and symlink/path escape
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dbp = root / "heldout.db"
+            init_heldout_sqlite_db(dbp, allow_overwrite=False, allowed_root=root)
+            with self.assertRaises(FileExistsError):
+                init_heldout_sqlite_db(dbp, allow_overwrite=False, allowed_root=root)
+            with self.assertRaises(ValueError):
+                init_heldout_sqlite_db(Path(tmp).parent / "escape.db", allowed_root=root)
+
+        # 3. _EvalWorkspace isolates DB per case and verify_whole_db_transition catches mutations
+        with _EvalWorkspace() as ws:
+            st = ws.open_case_store("unit-check")
+            before = snapshot_sqlite_tables(st.db_path)
+            import sqlite3 as _sq
+            conn = _sq.connect(st.db_path)
+            conn.execute("UPDATE patients SET allergies = 'Aspirin' WHERE patient_id = 'P-102'")
+            conn.commit()
+            conn.close()
+            after = snapshot_sqlite_tables(st.db_path)
+            ok, issues = verify_whole_db_transition(
+                before,
+                after,
+                target_patient_id="P-101",
+                expected_rx_id="RX-4092",
+                expected_refills_delta=0,
+            )
+            self.assertFalse(ok)
+            self.assertIn("non_target_patient_mutated", issues)
+
+    def test_m7_m8_l3_ab_reliability_pcm_hash_and_budgets(self) -> None:
+        # 1. Passage reference extraction keeps full doses+units, dates, 10-digit phones, and SIGs
+        norm = ClinicalNormalizer(kg=self.kg)
+        toks = _extract_passage_critical_tokens(
+            "Take amoxicillin-clavulanate 875 mg/125 mg PO BID. Next check 12/12/2026. Call (415) 555-0142.",
+            norm,
+        )
+        self.assertIn("875 mg/125 mg", toks)
+        self.assertIn("2026-12-12", toks)
+        self.assertIn("4155550142", toks)
+        self.assertIn("by mouth", toks)
+        self.assertIn("twice daily", toks)
+
+        # 2. Equal-budget A/B benchmark uses unbiased audit_boost_mode="none" & tracks Pass 1
+        bridge = GradiumBridge(api_key="dummy", kg=self.kg)
+        self.addCleanup(bridge.close)
+        good = _sine_wav(2.0)
+        stt_kw_seen = []
+        with patch.object(bridge, "tts_wav", return_value=(good, 10.0)), patch.object(
+            bridge,
+            "stt_wav",
+            side_effect=lambda wav, **kw: (
+                stt_kw_seen.append(kw.get("keywords"))
+                or "Take apixaban 5 milligrams by mouth twice daily.",
+                5.0,
+            ),
+        ):
+            ab = run_ab_passage_benchmark(bridge, [{"id": "p1", "text": "Take apixaban 5 mg PO BID."}])
+        self.assertTrue(all(k is None for k in stt_kw_seen))
+        self.assertIn("rxvoice_pass1_passed", ab[0])
+        self.assertIn("raw_cache_hit", ab[0])
+        self.assertIn("rxvoice_cache_hit", ab[0])
+
+        # 3. Pre-perturbation PCM hash detects duplicate sources even under different noise seeds
+        noisy1 = apply_telephony_noise_wav(good, seed=1)
+        noisy2 = apply_telephony_noise_wav(good, seed=2)
+        self.assertNotEqual(noisy1, noisy2)
+        base_hash = pcm_sha256(good)
+        rel = summarize_eval_reliability([
+            {
+                "case_id": "c1",
+                "eval_modality": "synthetic_tts_perturbed_8khz_awgn",
+                "source_pcm_sha256": base_hash,
+                "cache_flags": {"caller_tts": False, "caller_stt": False, "agent_tts": False, "agent_stt": False},
+                "hard_gate_passed": True,
+            },
+            {
+                "case_id": "c1",
+                "eval_modality": "synthetic_tts_perturbed_8khz_awgn",
+                "source_pcm_sha256": base_hash,
+                "cache_flags": {"caller_tts": False, "caller_stt": False, "agent_tts": True, "agent_stt": False},
+                "hard_gate_passed": True,
+            },
+        ])
+        self.assertEqual(rel["c1"]["duplicate_source_trials"], 1)
+        self.assertEqual(rel["c1"]["cached_trials"], 1)
+        self.assertFalse(rel["c1"]["independence_valid"])
+        self.assertEqual(rel["c1"]["trial_independence_label"], "repeat_pass_pow_k")
+
+        # 4. classify_recorded_human_telephony rejects silence/non-human
+        self.assertFalse(classify_recorded_human_telephony(good, "synthetic_tts"))
+        self.assertFalse(classify_recorded_human_telephony(_sine_wav(1.0, amp=0), "human_capture"))
+        self.assertTrue(classify_recorded_human_telephony(good, "human_capture"))
+
+        # 5. L3 estimate_eval_budget + resource-level _voice_catalog cache + InMemory/SQLite CallBudget
+        est = estimate_eval_budget(
+            [EvalCase("c1", "P-101", "Refill apixaban 5 mg", "refill_confirmed", [], "desc")]
+        )
+        self.assertEqual(est["tts_calls"], 3)
+        self.assertEqual(est["stt_calls"], 3)
+        self.assertEqual(est["catalog_calls"], 1)
+
+        mem_budget = InMemoryCallBudget(max_tts_calls=1, max_stt_calls=1, max_catalog_calls=1)
+        b_cat = GradiumBridge(api_key="dummy", kg=self.kg, budget=mem_budget)
+        self.addCleanup(b_cat.close)
+        fake_resp = MagicMock()
+        fake_resp.json.return_value = [
+            {"uid": "v0", "language": "en"},
+            {"uid": "v1", "language": "en"},
+        ]
+        fake_resp.raise_for_status = MagicMock()
+        with patch("rxvoice.gradium_bridge.requests.get", return_value=fake_resp) as mock_get:
+            self.assertEqual(b_cat.pick_voice(index=0)["uid"], "v0")
+            self.assertEqual(b_cat.pick_voice(index=1)["uid"], "v1")
+            self.assertEqual(mock_get.call_count, 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sq_budget = SQLiteCallBudget(Path(tmp) / "budget.db", max_tts_calls=1)
+            sq_budget.reserve(tts_calls=1, tts_chars=10)
+            with self.assertRaises(BudgetExceededError):
+                sq_budget.reserve(tts_calls=1, tts_chars=10)
+
+
+if __name__ == "__main__":
+    unittest.main()
