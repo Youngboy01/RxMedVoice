@@ -2199,9 +2199,15 @@ def _process_caller_request_core(
     words = frame.request_words
     if words is not None:
         require_confirmation = True
-    # Only reuse the initial request for a known member of its product set.
-    selected = (pending_question and followup == "refill" and len(frame.target_drugs) == 1
-                and kg.canonicalize(frame.target_drugs[0]) in products
+    # Only reuse the initial request for a known member of its product set (allowing non-LASA STT fuzzy resolution).
+    selected_canon = None
+    if len(frame.target_drugs) == 1:
+        selected_canon = kg.canonicalize(frame.target_drugs[0])
+        if selected_canon is None:
+            r_stat, r_cands = kg.resolve_term(frame.target_drugs[0], patient_rx_drugs=patient_rx_drugs)
+            if r_stat == "resolved" and r_cands:
+                selected_canon = r_cands[0]
+    selected = (pending_question and followup == "refill" and selected_canon in products
                 and not frame.preemption_flags and not frame.uncertain
                 and not needs_details and not raw_transcript.rstrip().endswith("?"))
     unsupported = (not selected and frame.intent == "refill" and words is not None and
@@ -2416,6 +2422,46 @@ def _process_caller_request_core(
             critical_tokens=frame.all_rx_ids[:2],
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=best_drug)
+
+    # Merge constituent ingredients that form a single KG combination drug AND deduplicate
+    # constituent ingredients when the combo drug is already present (e.g. STT "amoxicillin clavulinate").
+    if len(resolved_targets) > 1:
+        canon_list = [(kg.canonicalize(t) or t).lower().strip() for t in resolved_targets]
+        merged_pairs: Set[int] = set()
+        merged_combos: List[str] = []
+        for i in range(len(canon_list)):
+            if i in merged_pairs:
+                continue
+            for j in range(i + 1, len(canon_list)):
+                if j in merged_pairs:
+                    continue
+                c_fwd = kg.canonicalize(f"{canon_list[i]}-{canon_list[j]}")
+                c_rev = kg.canonicalize(f"{canon_list[j]}-{canon_list[i]}") if not c_fwd else None
+                combo = c_fwd or c_rev
+                if combo:
+                    merged_pairs.add(i)
+                    merged_pairs.add(j)
+                    if combo not in merged_combos:
+                        merged_combos.append(combo)
+                    break
+        if merged_combos:
+            resolved_targets = merged_combos + [
+                t for idx, t in enumerate(resolved_targets) if idx not in merged_pairs
+            ]
+        combo_parts: Set[str] = set()
+        for t in resolved_targets:
+            t_low = (kg.canonicalize(t) or t).lower().strip()
+            if "-" in t_low:
+                for part in t_low.split("-"):
+                    if part.strip():
+                        combo_parts.add(part.strip())
+        if combo_parts:
+            filtered_targets = [
+                t for t in resolved_targets
+                if (kg.canonicalize(t) or t).lower().strip() not in combo_parts
+            ]
+            if filtered_targets:
+                resolved_targets = filtered_targets
 
     if len(resolved_targets) > 1 and intent not in ("dosage_info", "interaction_query"):
         is_lasa = any(

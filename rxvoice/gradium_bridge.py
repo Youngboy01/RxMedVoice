@@ -2213,7 +2213,7 @@ class GradiumBridge:
         data_boundary: str = "public_cloud",
         kg: Optional[PharmacyKG] = None,
         budget: Optional[Any] = None,
-        io_timeout: float = 15.0,
+        io_timeout: float = 25.0,
         pronunciation_id: Optional[str] = None,
     ):
         if not math.isfinite(io_timeout) or io_timeout <= 0:
@@ -2445,7 +2445,7 @@ class GradiumBridge:
                 continue
             if phonetic and phonetic.strip() and key_low not in seen:
                 seen.add(key_low)
-                rules.append({"original": drug_key, "replacement": phonetic.strip()})
+                rules.append({"original": drug_key, "rewrite": phonetic.strip()})
         return rules
 
     def create_pronunciation_dictionary(
@@ -2453,6 +2453,7 @@ class GradiumBridge:
         name: str,
         rules: Sequence[Mapping[str, str]],
         *,
+        language: Optional[str] = None,
         set_default: bool = False,
     ) -> dict:
         """Create a Gradium Pronunciation Dictionary via REST and optionally set as default."""
@@ -2462,10 +2463,10 @@ class GradiumBridge:
         clean_rules: List[Dict[str, str]] = []
         for rule in rules:
             orig = str(rule.get("original", "")).strip()
-            repl = str(rule.get("replacement", "")).strip()
-            if not orig or not repl:
-                raise ValueError("Each pronunciation rule must include non-empty 'original' and 'replacement'")
-            clean_rules.append({"original": orig, "replacement": repl})
+            rw = str(rule.get("rewrite") or rule.get("replacement") or "").strip()
+            if not orig or not rw:
+                raise ValueError("Each pronunciation rule must include non-empty 'original' and 'rewrite'")
+            clean_rules.append({"original": orig, "rewrite": rw})
         if not clean_rules:
             raise ValueError("At least one pronunciation rule is required")
 
@@ -2475,7 +2476,11 @@ class GradiumBridge:
             requests.post,
             f"{API_BASE}/pronunciations/",
             headers=self._headers(),
-            json={"name": clean_name, "rules": clean_rules},
+            json={
+                "name": clean_name,
+                "language": (language or self.language).strip(),
+                "rules": clean_rules,
+            },
             timeout=self.io_timeout,
         )
         resp.raise_for_status()

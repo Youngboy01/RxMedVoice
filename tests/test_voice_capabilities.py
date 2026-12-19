@@ -51,8 +51,8 @@ class TestGradiumFeaturesOffline(unittest.TestCase):
         self.assertGreater(len(all_rules), 10)
         for rule in all_rules:
             self.assertIn("original", rule)
-            self.assertIn("replacement", rule)
-            self.assertTrue(rule["original"] and rule["replacement"])
+            self.assertIn("rewrite", rule)
+            self.assertTrue(rule["original"] and rule["rewrite"])
 
         lasa_rules = bridge.build_clinical_pronunciation_rules(include_lasa_only=True)
         self.assertGreater(len(lasa_rules), 0)
@@ -84,12 +84,15 @@ class TestGradiumFeaturesOffline(unittest.TestCase):
         with patch("rxvoice.gradium_bridge.requests.post", side_effect=[create_resp, tts_resp]) as post_mock:
             created = bridge.create_pronunciation_dictionary(
                 "RxVoice Clinical",
-                [{"original": "apixaban", "replacement": "uh-PIX-uh-ban"}],
+                [{"original": "apixaban", "rewrite": "uh-PIX-uh-ban"}],
                 set_default=True,
             )
             self.assertEqual(created["pronunciation_id"], "pdict_clinical_123")
             self.assertEqual(bridge.pronunciation_id, "pdict_clinical_123")
             self.assertEqual(bridge.last_session_id, "sess-pdict-001")
+            create_payload = post_mock.call_args_list[0].kwargs["json"]
+            self.assertEqual(create_payload["language"], "en")
+            self.assertEqual(create_payload["rules"][0], {"original": "apixaban", "rewrite": "uh-PIX-uh-ban"})
 
             out_wav, _ = bridge.tts_wav("Refill apixaban five milligrams.", voice_id="voice-1")
             self.assertTrue(out_wav.startswith(b"RIFF"))
@@ -435,6 +438,41 @@ class TestZeroPhiContextualResolver(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(dec.action, "clarify_product")
         self.assertIn("atorvastatin", dec.response_text.lower())
         self.assertIn("bedtime", dec.response_text.lower())
+
+    def test_stt_drift_followup_and_combo_allergy_dedup(self):
+        # Regression: STT drift "atrovastatin" on clarify_product follow-up must advance to confirm_refill
+        session = CallSession(authenticated=True, bound_patient_id="P-101")
+        _, dec1 = process_caller_request(
+            "I need the one I take at night.",
+            "P-101",
+            self.store,
+            session=session,
+            nlu=self.nlu,
+            require_confirmation=True,
+        )
+        self.assertEqual(dec1.action, "clarify_product")
+        _, dec2 = process_caller_request(
+            "yes, atrovastatin 20 milligrams.",
+            "P-101",
+            self.store,
+            session=session,
+            nlu=self.nlu,
+            require_confirmation=True,
+        )
+        self.assertEqual(dec2.action, "confirm_refill")
+        self.assertEqual(dec2.rx_id, "RX-4093")
+
+        # Regression: STT drift "amoxicillin clavulinate" must not trigger multi_refill_clarify before allergy veto
+        s_p102 = CallSession(authenticated=True, bound_patient_id="P-102")
+        _, dec_allergy = process_caller_request(
+            "can you refill my amoxicillin clavulinate?",
+            "P-102",
+            self.store,
+            session=s_p102,
+            nlu=self.nlu,
+            require_confirmation=True,
+        )
+        self.assertEqual(dec_allergy.action, "blocked_allergy")
 
 
 if __name__ == "__main__":
