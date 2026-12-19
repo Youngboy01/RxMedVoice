@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" href="data:,"><title>RxVoice · Call practice</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f1f5f1;color:#133e38;font:16px/1.5 system-ui}main{max-width:880px;margin:auto;padding:5vh 20px}header,.row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+h1{font:600 26px Georgia;margin:0}h2{font:500 clamp(26px,4vw,36px)/1.23 Georgia;margin:15px 0 22px}small{font-size:13px}section{padding:clamp(20px,4vw,36px);border-radius:24px;margin:18px 0;background:white}
+#call{background:#103e38;color:white}#tag{color:#a1ebca;letter-spacing:2px;font-size:12px;text-transform:uppercase}
+button{cursor:pointer;border:1px solid #b6cdc6;border-radius:13px;padding:12px 16px;font:600 15px system-ui;color:#144039;background:#fff}button:hover:enabled{background:#cef5dd}button:focus-visible{outline:3px solid #fea355}button:disabled{opacity:.45;cursor:default}button.primary{background:#8be4bc}#stop{background:#ffe1cc;color:#71341d}#choices{display:grid;grid-template-columns:1fr 1fr;gap:10px}#choices button{text-align:left}#choices button:last-child{grid-column:1/-1}p{margin:0 0 14px}b{font-size:14px}footer{color:#47645f;font-size:14px}#latency{color:#b8dbd5}#actions{margin-top:14px;justify-content:flex-start}#state{margin:0 0 12px}#state:empty{display:none}
+</style><main>
+<header><h1>✳ RxVoice</h1><small>Local practice · Fictional prescriptions</small><button id="reset">New trial</button></header>
+<section id="call"><div class="row"><b id="tag">Pharmacy assistant</b><small id="latency"></small></div>
+<h2 id="text" aria-live="polite">What can I help you with?</h2>
+<div class="row"><button id="stop" disabled>Interrupt audio</button><button id="mic">Enable voice interruption</button></div></section>
+<section><p id="state" role="status"></p><p><b>Try a request</b> · <small>Use fictional details only. Review the words before sending.</small></p>
+<div class="row" style="margin-bottom:18px"><button id="speak">Speak</button><input type="text" id="words" aria-label="Review request" maxlength="220" placeholder="Check the status of RX4092" style="flex:1;min-width:150px;padding:13px;border:1px solid #b6cdc6;border-radius:12px;font-size:16px"><button id="send">Send</button></div><p><b>Or choose a shortcut</b></p>
+<div id="choices"><button data-op="refill">Refill apixaban · 5 mg</button><button data-op="second">Refill atorvastatin · 20 mg</button>
+<button data-op="timing">Can I pick up early?</button><button data-op="number">Enter Rx 4092</button>
+<button data-op="status">Check my prescription status</button></div>
+<div class="row" style="margin-top:12px"><button id="listen">Speak Rx number</button><input id="digits" inputmode="numeric" maxlength="12" placeholder="Review digits" aria-label="Prescription number" style="padding:12px;border:1px solid #b6cdc6;border-radius:12px;width:135px;font-size:16px"><button id="use">Use number</button></div>
+<div id="actions" class="row"><button class="primary" data-op="confirm">1 · Confirm</button><button data-op="cancel">2 · Cancel</button><button data-op="receipt" hidden>Replay receipt</button></div></section>
+<footer>Use headphones. Voice interruption detects sound. Speech is transcribed locally. Review the result before sending. Only matching verified responses play audio. Use a new trial for each participant.<br><br><button id="barge">Test recorded interruption</button> <small>During playback, simulate a caller using public speech.</small></footer>
+</main><script>
+const el=id=>document.getElementById(id), buttons=[...document.querySelectorAll('[data-op]')], receipt=buttons.at(-1)
+let id,ticket,playing,busy=false,ctx,stream,detector,round=0
+function lock(value){busy=value;for(const b of buttons)b.disabled=value;el('reset').disabled=value;el('listen').disabled=value;el('use').disabled=value;el('speak').disabled=value;el('send').disabled=value}
+async function send(op){
+ const r=await fetch('/turn',{signal:AbortSignal.timeout(8000),method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({op,id,ticket,text:op==="spoken"?el("words").value:undefined})})
+ if(!r.ok)throw Error("Trial expired. Start a new trial.")
+ const a=await r.json();ticket=a.ticket;return a
+}
+function error(e){el('state').textContent=e.message;lock(false)}
+async function start(){
+ lock(true);el('digits').value='';el('words').value='';round++;el('stop').disabled=true;receipt.hidden=true
+ try{id=(await send('start')).id;el('text').textContent='What can I help you with?';el('latency').textContent='';el('state').textContent='';el('tag').textContent='Pharmacy assistant';lock(false)}catch(e){error(e)}
+}
+async function finish(ok,reason){
+ const p=playing;if(!p)return
+ playing=null;el('stop').disabled=true;p.audio.onended=p.audio.onerror=p.audio.onplaying=null;p.audio.pause();p.audio.removeAttribute('src')
+ try{await send(ok?'heard':'cut')
+ el('tag').textContent=ok?'Your turn':'Playback stopped'
+ const saved=['refill_confirmed','receipt_replay','refill_requested'].includes(p.action)
+ receipt.hidden=!(saved&&!ok)
+ el('state').textContent=ok?'':reason+(saved?' The database was updated. Replay the receipt without submitting again.':p.action==='confirm_refill'?' Please request the refill again before confirming.':'')
+ lock(false)}catch(e){error(e)}
+}
+async function turn(op){
+ if(busy)return
+ lock(true);const t=performance.now();el('latency').textContent='';el('state').textContent=''
+ try{const a=await send(op);if(op==='spoken')el('words').value='';el('text').textContent=a.text;el('tag').textContent='Pharmacy assistant'
+ const audio=new Audio();playing={audio,action:a.action}
+ if(!a.audio)return finish(false,'Text only. No matching verified audio.')
+ audio.onplaying=()=>{if(playing?.audio===audio){el('latency').textContent=Math.round(performance.now()-t)+' ms to playback';el('stop').disabled=false}}
+ audio.onended=()=>finish(true);audio.onerror=()=>finish(false,'Audio unavailable.')
+ audio.src='data:audio/wav;base64,'+a.audio
+ await audio.play()}catch(e){if(playing)finish(false,'Playback failed.');else if(op==='confirm'||op==='spoken'||op==='receipt'){
+ receipt.hidden=false;error(Error('Connection lost. Try receipt replay before requesting another refill.'))
+ }else error(e)}
+}
+function detect(source,automatic){
+ const analyser=ctx.createAnalyser();analyser.fftSize=1024;source.connect(analyser)
+ const samples=new Float32Array(analyser.fftSize);let count=0,done=false
+ const target=playing
+ function tick(){
+ if(done||automatic&&playing!==target)return
+ analyser.getFloatTimeDomainData(samples)
+ const rms=Math.sqrt(samples.reduce((a,x)=>a+x*x,0)/samples.length)
+ count=playing&&rms>.022?count+1:0
+ if(count>=3){count=0;finish(false,automatic?'Recorded speech detected.':'Voice detected.')}
+ requestAnimationFrame(tick)}
+ tick();return ()=>{done=true;source.disconnect()}
+}
+async function context(){ctx??=new AudioContext();await ctx.resume()}
+el('mic').onclick=async()=>{
+ if(stream){stream.getTracks().forEach(t=>t.stop());detector();stream=null;el('mic').textContent='Enable voice interruption';return}
+ try{await context();stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true}})
+ detector=detect(ctx.createMediaStreamSource(stream),false);el('mic').textContent='Turn off microphone'}catch(e){el('state').textContent='No microphone access. You can still interrupt with the button.'}
+}
+el('barge').onclick=async()=>{
+ if(!playing){el('state').textContent='Start a response first, then test the interruption.';return}
+ const current=playing;await context();const src=ctx.createBufferSource()
+ src.buffer=await ctx.decodeAudioData(await (await fetch('/speaker.wav')).arrayBuffer())
+ if(playing!==current)return
+ const detach=detect(src,true);src.onended=detach;src.start()
+}
+el('use').onclick=()=>{
+ const digits=el('digits').value.trim()
+ if(!/^[0-9]{4,12}$/.test(digits)){el('state').textContent='Enter a complete number from your fictional label.';return}
+ turn(digits)
+}
+let recording
+el('send').onclick=()=>{if(el('words').value.trim())turn('spoken')}
+el('listen').onclick=()=>capture(true)
+el('speak').onclick=()=>capture(false)
+async function capture(numbers){
+ const control=el(numbers?'listen':'speak'), field=el(numbers?'digits':'words')
+ if(recording){recording.stop();return}
+ lock(true);field.value=''
+ try{
+ await context()
+ const source=await navigator.mediaDevices.getUserMedia({audio:true})
+ setTimeout(()=>source.getTracks().forEach(t=>t.stop()),8000)
+ const rec=new MediaRecorder(source), chunks=[]
+ recording=rec
+ rec.ondataavailable=e=>chunks.push(e.data)
+ rec.onstop=async()=>{
+ source.getTracks().forEach(t=>t.stop());recording=null;control.disabled=true
+ control.textContent=numbers?'Speak Rx number':'Speak';el('state').textContent='Checking locally…'
+ try{
+ const decoded=await ctx.decodeAudioData(await new Blob(chunks).arrayBuffer())
+ const offline=new OfflineAudioContext(1,Math.min(128000,Math.ceil(decoded.duration*16000)),16000)
+ const node=offline.createBufferSource();node.buffer=decoded;node.connect(offline.destination);node.start()
+ const pcm=Int16Array.from((await offline.startRendering()).getChannelData(0),x=>Math.max(-1,Math.min(1,x))*32767)
+ const r=await fetch(numbers?'/digits':'/speech',{method:'POST',body:pcm})
+ const digits=(await r.json()).digits||''
+ field.value=digits;el('state').textContent=digits?'Check the transcription before sending.':'Please try again or type your request.'
+ lock(false)
+ }catch(e){error(e)}
+ }
+ rec.start();control.disabled=false;control.textContent='Stop recording';el('state').textContent='Speak now, then press Stop recording.'
+ setTimeout(()=>{if(rec.state==='recording')rec.stop()},7000)
+ }catch(e){recording=null;error(e)}
+}
+el('reset').onclick=start;el('stop').onclick=()=>finish(false,'You interrupted the assistant.')
+for(const b of buttons)b.onclick=()=>turn(b.dataset.op)
+start()
+</script></html>

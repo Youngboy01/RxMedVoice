@@ -34,3 +34,6 @@ EXECUTION_GUIDE.md
 RxVoice-combined-review.md
 fix.md
 .agents
+# Local pilot dependencies and browser test output
+/local_asr/
+/.playwright-cli/
