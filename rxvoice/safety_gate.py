@@ -69,6 +69,8 @@ from .normalizer import ClinicalNormalizer
 from .telemetry import StageTimer, TurnTelemetry
 
 VALID_SAFETY_ACTIONS: FrozenSet[str] = frozenset({
+    "clarify_product",
+    "eligibility_info",
     "refill_confirmed",
     "refill_requested",
     "confirm_refill",
@@ -176,6 +178,8 @@ class CallSession:
 
     authenticated: bool = False
     pending_intent: Optional[str] = None
+    clarification_until: float = 0.0
+    needs_product_details: bool = False
     pending_rx_id: Optional[str] = None
     pending_drug: Optional[str] = None
     pending_action: Optional[str] = None
@@ -607,6 +611,8 @@ def _clear_pending_session(session: Optional[CallSession], reset_stalls: bool = 
     session.pending_action = None
     session.active_offer = None
     session._pending_frame = None
+    session.clarification_until = 0.0
+    session.needs_product_details = False
     if reset_stalls:
         session.consecutive_stalls = 0
 
@@ -710,6 +716,8 @@ def _build_resumed_frame_from_session(session: CallSession) -> NLUFrame:
             has_invalid_quantity=saved.has_invalid_quantity,
             preemption_flags=list(saved.preemption_flags),
             reported_allergy_or_reaction=saved.reported_allergy_or_reaction,
+            form_role=saved.form_role, original=saved.original, product_count=saved.product_count,
+            uncertain=saved.uncertain, inquiry_only=saved.inquiry_only,
         )
     return NLUFrame(
         cleaned_text="",
@@ -1181,6 +1189,13 @@ def _process_caller_request_core(
         session.bound_patient_id = patient_id
         session.turn_seq += 1
 
+    if session and session.pending_action == "clarify_product":
+        if time.monotonic() >= session.clarification_until:
+            _clear_pending_session(session)
+        elif dtmf_digit and dtmf_digit.isascii() and dtmf_digit.isdigit() and len(dtmf_digit) >= 4 and not raw_transcript.strip():
+            # Only complete keypad sequences from the transport, never individual confirmation keys.
+            raw_transcript = "RX-" + dtmf_digit
+            nlu = DeterministicNLUExtractor(kg=kg)
     prev_pending_action = session.pending_action if session is not None else None
 
     # -----------------------------------------------------------------------
@@ -1374,6 +1389,10 @@ def _process_caller_request_core(
         and not resumed_from_mfa
     ):
         offer = session.active_offer
+        if dtmf_digit is not None and (raw_transcript.strip() or dtmf_digit not in ("1","2")):
+            _clear_pending_session(session)
+            return ExtractedRequest(raw_transcript,"cancel",None,None,[]), SafetyDecision(
+                action="cancelled", response_text="I cancelled that request because the inputs were unclear. No refill was submitted.", critical_tokens=[])
         if dtmf_digit == "2":
             _clear_pending_session(session, reset_stalls=True)
             req = ExtractedRequest(raw_transcript, "cancel", offer.rx_id, offer.drug_name, [])
@@ -1466,6 +1485,14 @@ def _process_caller_request_core(
         session.active_offer = None
         session.pending_action = None
 
+    if dtmf_digit is not None and not raw_transcript.strip() and not resumed_from_mfa:
+        waiting = session is not None and session.pending_action == "clarify_product"
+        message = ("Please read the medication name and strength from the label."
+                   if waiting else "There is nothing waiting for confirmation. How can I help?")
+        return ExtractedRequest("", "unknown", None, None, []), SafetyDecision(
+            action="clarify_product" if waiting else "clarify_intent",
+            response_text=message, critical_tokens=[])
+
     if not resumed_from_mfa:
         ctx_peek = store.get_patient(patient_id)
         is_already_authed = (
@@ -1493,7 +1520,7 @@ def _process_caller_request_core(
             )
             if (
                 type(extractor) not in (DeterministicNLUExtractor, HybridNLUExtractor)
-                or frame.source != "deterministic"
+                or (type(extractor) is DeterministicNLUExtractor and frame.source != "deterministic")
             ):
                 frame = post_validate_nlu_frame(
                     frame,
@@ -1833,6 +1860,60 @@ def _process_caller_request_core(
 
     patient_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
 
+    needs_details = False
+    pending_question = prev_pending_action=="clarify_product" and session is not None
+    if pending_question:
+        followup = session.pending_intent
+        needs_details = session.needs_product_details and not (
+            frame.requested_strength and frame.target_drugs and not frame.has_invalid_quantity)
+        _clear_pending_session(session)
+        if followup=="early_inquiry" and frame.intent=="refill":
+            frame.inquiry_only=True
+        if followup and frame.intent=="unknown" and not frame.preemption_flags and (
+                frame.rx_id or frame.target_drugs):
+            frame.intent=followup
+        require_confirmation=True
+    prompt = None
+    if needs_details and frame.intent in ("refill","unknown"):
+        prompt="Please give both the medication name and strength from the label, or say pharmacist."
+    elif frame.intent=="past":
+        prompt="Are you calling to check a previous pickup or request something new?"
+    elif frame.intent in ("status", "dosage_info") and frame.form_role in (
+            "unresolved", "additional", "conflict"):
+        prompt = "Which medication are you asking about? Please read its name and form from the label."
+    elif frame.intent in ("status", "dosage_info") and frame.form_role == "change":
+        prompt="Are you checking a prescription or asking to change its form?"
+    elif frame.intent in ("refill","unknown","early_inquiry"):
+        if len(frame.all_rx_ids)>1:
+            prompt="I heard two prescription numbers. Say one number or enter it on the keypad."
+        elif frame.form_role=="conflict":
+            prompt="I heard a correction. Which one prescription would you like to refill?"
+        elif frame.product_count>1:
+            if frame.quantity_exprs:
+                prompt="Let's handle one at a time. Say the first medication name and strength together."
+            else:
+                prompt="Let's take these one at a time. Which prescription should we start with?"
+        elif frame.form_role=="change":
+            prompt="For a change of form, please say pharmacist. Otherwise, repeat the product name."
+        elif frame.intent=="early_inquiry" and not frame.rx_id and not any(
+                kg.canonicalize(t) for t in frame.target_drugs):
+            prompt="Which prescription should I check? Say its number or enter it on the keypad."
+        elif frame.form_role in ("additional","change","unresolved"):
+            prompt="Which product do you mean? Please give the name and form from the label."
+        elif frame.uncertain:
+            prompt="Please say the medication name and strength together, as printed on the label."
+    if prompt:
+        _clear_pending_session(session)
+        if session and frame.form_role!="change" and frame.intent in ("refill","early_inquiry"):
+            session.pending_action="clarify_product"
+            session.pending_intent="early_inquiry" if frame.inquiry_only else frame.intent
+            session.needs_product_details = needs_details or (
+                (frame.product_count>1 and bool(frame.quantity_exprs)) or
+                frame.form_role=="unresolved" or
+                (frame.uncertain and len(frame.all_rx_ids)<2 and frame.product_count<=1))
+            session.clarification_until=time.monotonic()+60
+        return ExtractedRequest(frame.cleaned_text,frame.intent,frame.rx_id,None,frame.target_drugs), SafetyDecision(
+            action="clarify_product",response_text=prompt,critical_tokens=[])
     with StageTimer(telemetry, "kg_resolve_ms"):
         resolved_targets, target_lasa_ambig, fuzzy_targets, oov_targets = _resolve_candidate_terms(
             frame.target_drugs, kg, patient_rx_drugs, mentions=frame.drug_mentions
@@ -2483,7 +2564,7 @@ def _process_caller_request_core(
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
-    if intent != "refill":
+    if intent not in ("refill","early_inquiry"):
         dec = SafetyDecision(
             action="clarify_intent",
             rx_id=rx_code,
@@ -2718,6 +2799,15 @@ def _process_caller_request_core(
     # -----------------------------------------------------------------------
     # Stage 3: Mandatory Confirmation OfferToken (C3) or Atomic Sink Execution
     # -----------------------------------------------------------------------
+    if intent=="early_inquiry" or frame.inquiry_only:
+        _clear_pending_session(session)
+        issue = store._validate_rx_eligibility_in_tx(matched_rx, business_date=business_date,
+                    min_elapsed_pct=min_elapsed_pct,dea_schedule=dea_schedule)
+        if issue:
+            return req, _format_sink_failure(issue["reason"],issue,rx_code=rx_code,drug=drug,strength=strength)
+        return req, SafetyDecision(action="eligibility_info",rx_id=rx_code,drug_name=drug,
+            response_text="The timing check passed. Nothing was submitted. To request a refill, say refill and the prescription number.",
+            critical_tokens=[])
     if require_confirmation or is_fuzzy_only:
         if session is not None:
             pb_gen = (
@@ -2754,7 +2844,7 @@ def _process_caller_request_core(
             drug_name=drug,
             response_text=(
                 f"I found prescription {rx_code} for {drug} {strength}, {sig_text}. "
-                "Please say confirm refill or press 1 to submit this request."
+                "Say confirm refill or press 1. To cancel, say cancel or press 2."
             ),
             critical_tokens=[rx_code, drug, strength],
         )
