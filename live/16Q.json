@@ -1,0 +1,1 @@
+["I need to refill RX-4092 or maybe RX-4093", 1122, {"completion_tokens": 81, "prompt_tokens": 194, "total_tokens": 275}, "{\n  \"request_words\": \"refill\",\n  \"intent\": \"refill\",\n  \"items\": [],\n  \"rx\": [\n    \"RX-4092\",\n    \"RX-4093\"\n  ],\n  \"form\": \"none\",\n  \"escalation\": \"none\",\n  \"uncertain\": false\n}"]

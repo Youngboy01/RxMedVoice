@@ -339,6 +339,13 @@ class PlaybackGate:
         with self._lock:
             return self._active
 
+    def begin_playback(self) -> int:
+        """Allocate a new, unacknowledged generation before issuing an offer."""
+        with self._lock:
+            self._generation += 1
+            self._completed_generation = None
+            return self._generation
+
     def interrupt(self, reason: str = "barge_in") -> int:
         if reason not in VALID_INTERRUPT_REASONS:
             raise ValueError(f"Unsupported interrupt reason: {reason!r}")
@@ -2203,7 +2210,12 @@ class GradiumBridge:
         data_boundary: str = "public_cloud",
         kg: Optional[PharmacyKG] = None,
         budget: Optional[Any] = None,
+        io_timeout: float = 15.0,
     ):
+        if not math.isfinite(io_timeout) or io_timeout <= 0:
+            raise ValueError("io_timeout must be finite and positive")
+        self.io_timeout = io_timeout
+        self._http_slots = threading.BoundedSemaphore(2)
         if type(enable_disk_cache) is not bool:
             raise TypeError("enable_disk_cache must be a bool")
         if type(allow_audio_export) is not bool:
@@ -2290,6 +2302,27 @@ class GradiumBridge:
             raise RuntimeError("Gradium api_key is required (use GradiumBridge.from_env() for env opt-in).")
         return {"x-api-key": self.api_key}
 
+    def _http(self, request, *args, **kwargs):
+        """Bound caller wait even during DNS or slow trickle. Late results stay private."""
+        if not self._http_slots.acquire(blocking=False):
+            raise TimeoutError("Voice requests still in flight")
+        future = concurrent.futures.Future()
+
+        def send():
+            try:
+                future.set_result(request(*args, **kwargs))
+            except Exception as exc:
+                future.set_exception(exc)
+            finally:
+                self._http_slots.release()
+
+        try:
+            threading.Thread(target=send, daemon=True).start()
+        except Exception:
+            self._http_slots.release()
+            raise
+        return future.result(timeout=self.io_timeout)
+
     def pick_voice(self, language: Optional[str] = None, index: int = 0) -> dict:
         lang = language or self.language
         cache_key = f"{lang}:{index}"
@@ -2300,11 +2333,11 @@ class GradiumBridge:
 
         if catalog is None:
             self._reserve_budget(catalog_calls=1)
-            resp = requests.get(
+            resp = self._http(requests.get,
                 f"{API_BASE}/voices/",
                 headers=self._headers(),
                 params={"include_catalog": "true"},
-                timeout=30,
+                timeout=self.io_timeout,
             )
             resp.raise_for_status()
             fetched = tuple(resp.json())
@@ -2361,11 +2394,11 @@ class GradiumBridge:
             payload["json_config"] = {"padding_bonus": padding_bonus}
 
         t0 = time.perf_counter()
-        resp = requests.post(
+        resp = self._http(requests.post,
             f"{API_BASE}/post/speech/tts",
             headers=self._headers(),
             json=payload,
-            timeout=120,
+            timeout=self.io_timeout,
         )
         resp.raise_for_status()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
@@ -2375,7 +2408,11 @@ class GradiumBridge:
             _atomic_write_bytes(cache_path, wav_bytes)
         return wav_bytes, elapsed_ms
 
-    async def _stt_async(
+    async def _stt_async(self, wav_bytes: bytes, **options) -> str:
+        async with asyncio.timeout(self.io_timeout):
+            return await self._recognize(wav_bytes, **options)
+
+    async def _recognize(
         self,
         wav_bytes: bytes,
         keyword_boost_id: Optional[str] = None,
@@ -2502,9 +2539,6 @@ class GradiumBridge:
         """True incremental live TTS chunk generator with PlaybackGate preemption (H8, M6)."""
         import gradium
 
-        vid = voice_id or self.pick_voice()["uid"]
-        self._reserve_budget(tts_calls=1, tts_chars=len(text))
-
         gate_cid = call_id or (playback_gate.call_id if playback_gate is not None else "")
         gate_inc = incarnation_id or (playback_gate.incarnation_id if playback_gate is not None else "")
         gate_gen = (
@@ -2513,6 +2547,35 @@ class GradiumBridge:
             else (playback_gate.generation if playback_gate is not None else 0)
         )
 
+        def current():
+            return playback_gate is None or playback_gate.accept_frame(gate_cid, gate_inc, gate_gen)
+
+        async def receive(operation):
+            # Wait for network progress without tying cancellation to the next frame.
+            async with asyncio.timeout(self.io_timeout):
+                if playback_gate is None:
+                    return await operation
+                pending = asyncio.ensure_future(operation)
+                try:
+                    while not pending.done():
+                        if not current():
+                            return None
+                        await asyncio.wait((pending,), timeout=.03)
+                    return pending.result()
+                finally:
+                    if not pending.done():
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+
+        if not current():
+            return
+        if not voice_id:
+            voice = await receive(asyncio.to_thread(self.pick_voice))
+            if not current() or voice is None:
+                return
+            voice_id = voice["uid"]
+        self._reserve_budget(tts_calls=1, tts_chars=len(text))
+        vid = voice_id
         client = gradium.client.GradiumClient(api_key=self.api_key)
         setup: gradium.TTSSetup = {
             "model_name": DEFAULT_MODEL_NAME,
@@ -2522,23 +2585,27 @@ class GradiumBridge:
         if padding_bonus:
             setup["json_config"] = {"padding_bonus": padding_bonus}
 
-        stream = await client.tts_stream(setup, text)
-        interrupted = False
+        stream = await receive(client.tts_stream(setup, text))
+        if stream is None:
+            return
+        chunks = aiter(stream.iter_bytes())
         try:
-            async for chunk in stream.iter_bytes():
-                if playback_gate is not None and not playback_gate.accept_frame(
-                    gate_cid, gate_inc, gate_gen, chunk
-                ):
-                    interrupted = True
+            while current():
+                chunk = await receive(anext(chunks, None))
+                if chunk is None or not current():
                     break
                 yield chunk
         finally:
-            aclose = getattr(stream, "aclose", None)
-            if callable(aclose):
-                await aclose()
-
-        if not interrupted and playback_gate is not None:
-            playback_gate.mark_completed(gate_cid, gate_inc, gate_gen)
+            # Gradium 0.6.5 exposes iter_bytes but holds its WebSocket generator
+            # on _stream. Close both on a break between frames.
+            transport = stream if callable(getattr(stream, "aclose", None)) else getattr(stream, "_stream", None)
+            for resource in (chunks, transport):
+                close = getattr(resource, "aclose", None)
+                if callable(close):
+                    async with asyncio.timeout(self.io_timeout):
+                        await close()
+        # Only the playback consumer can acknowledge a verified, drained response.
+        # Exhausting a network iterator does not establish that it was heard.
 
     async def _tts_stream_async(
         self,
@@ -2550,7 +2617,9 @@ class GradiumBridge:
     ) -> Tuple[bytes, float, float]:
         t0 = time.perf_counter()
         ttfa_ms: Optional[float] = None
-        chunks: List[bytes] = []
+        if playback_gate is not None and generation is None:
+            generation = playback_gate.generation
+        data = bytearray()
         async for chunk in self.iter_tts_stream_async(
             text,
             voice_id=voice_id,
@@ -2558,11 +2627,24 @@ class GradiumBridge:
             playback_gate=playback_gate,
             generation=generation,
         ):
-            if ttfa_ms is None:
-                ttfa_ms = (time.perf_counter() - t0) * 1000.0
-            chunks.append(chunk)
+            data.extend(chunk)
+            if ttfa_ms is None and len(data) >= 44:
+                # A header or half a sample cannot be played. wave handles padded
+                # metadata chunks and interleaved channels across packet boundaries.
+                try:
+                    with wave.open(io.BytesIO(data), "rb") as wav:
+                        if len(wav.readframes(1)) == wav.getnchannels() * wav.getsampwidth():
+                            ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                except (EOFError, wave.Error):
+                    pass
+        if playback_gate is not None and not playback_gate.accept_frame(
+            playback_gate.call_id, playback_gate.incarnation_id, generation
+        ):
+            raise InterruptedError("Playback interrupted before synthesis completed")
+        if ttfa_ms is None:
+            raise ValueError("Voice stream ended without a complete WAV frame")
         total_ms = (time.perf_counter() - t0) * 1000.0
-        return _patch_wav_header(b"".join(chunks)), (ttfa_ms or total_ms), total_ms
+        return _patch_wav_header(bytes(data)), ttfa_ms, total_ms
 
     async def tts_stream_wav_async(
         self,
@@ -2573,7 +2655,9 @@ class GradiumBridge:
         generation: Optional[int] = None,
     ) -> Tuple[bytes, float, float]:
         """Native async streaming TTS entrypoint (M6)."""
-        vid = voice_id or self.pick_voice()["uid"]
+        if playback_gate is not None and generation is None:
+            generation = playback_gate.generation
+        vid = voice_id or (await asyncio.to_thread(self.pick_voice))["uid"]
         cache_path: Optional[Path] = None
         if self.enable_disk_cache and playback_gate is None:
             cache_key = self._tts_cache_key("stream", vid, padding_bonus, text)
@@ -2599,6 +2683,8 @@ class GradiumBridge:
         generation: Optional[int] = None,
     ) -> Tuple[bytes, float, float]:
         """Stream TTS via WebSocket and return (wav_bytes, ttfa_ms, total_ms)."""
+        if playback_gate is not None and generation is None:
+            generation = playback_gate.generation
         vid = voice_id or self.pick_voice()["uid"]
         cache_path: Optional[Path] = None
         if self.enable_disk_cache and playback_gate is None:

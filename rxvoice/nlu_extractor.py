@@ -271,6 +271,7 @@ class NLUFrame:
     uncertain: bool = False
     original: str = ""
     inquiry_only: bool = False
+    request_words: Optional[str] = None
     product_count: int = 0
 
 
@@ -2514,6 +2515,8 @@ class NeuralNLUExtractor:
             return None
 
         if "items" in parsed:
+            if not isinstance(parsed.get("request_words", ""), str):
+                return None
             from .semantic import unpack
             parsed = unpack(parsed)
 
@@ -2527,6 +2530,7 @@ class NeuralNLUExtractor:
                 co_drugs_asked=parsed["other"], form_role=parsed["form"],
                 clinical_escalation=esc, emergency_signal=esc.startswith("emergency"),
                 handoff_requested=esc=="pharmacist_handoff" or parsed["intent"]=="handoff",
+                request_words=parsed.get("request_words", ""),
                 product_count=len(parsed["names"]),
                 uncertain=parsed["uncertain"] or bool(strength and not match),
                 requested_strength=StrengthSpec(float(match[1]),match[2]) if match else None)
@@ -3049,8 +3053,10 @@ def post_validate_nlu_frame(
     role = frame.form_role
     # Preserve an unnamed product as a question; never delete a possible second request.
     words = set(_build_transcript_tokens(cleaned_text))
-    if any(m.kind=="oov_candidate" and m.surface.lower() in form_terms for m in det.drug_mentions):
-        role="unresolved"
+    if any(t in form_terms for t in neural_targets) or any(
+            m.kind == "oov_candidate" and m.surface.lower() in form_terms
+            for m in det.drug_mentions):
+        role = "unresolved"
     if role=="change" and not words.intersection(form_terms) and det.requested_strength and (
             frame.requested_strength and frame.requested_strength.value==det.requested_strength.value
             and _UNIT_ALIASES.get(frame.requested_strength.unit)==det.requested_strength.unit
@@ -3109,9 +3115,13 @@ def post_validate_nlu_frame(
         has_invalid_quantity=det.has_invalid_quantity,
         preemption_flags=det.preemption_flags,
         reported_allergy_or_reaction=det.reported_allergy_or_reaction,
+        request_words=frame.request_words,
         original=raw_transcript, form_role=role, product_count=frame.product_count,
         inquiry_only=det.intent=="early_inquiry" or neural_intent=="early_inquiry",
-        uncertain=frame.uncertain or len(frame.all_rx_ids)>1,
+        uncertain=(frame.uncertain or len(frame.all_rx_ids) > 1 or
+                   (intent == "unknown" and validated_strength is not None and
+                    bool(neural_targets) and kg is not None and
+                    not any(kg.canonicalize(t) for t in neural_targets))),
     )
 
 
@@ -3160,12 +3170,15 @@ class HybridNLUExtractor:
                     prior_intent=prior_intent,
                 )
 
-        return self.deterministic.extract(
+        fallback = self.deterministic.extract(
             raw_transcript,
             prior_intent=prior_intent,
             patient_rx_ids=patient_rx_ids,
             patient_rx_drugs=patient_rx_drugs,
         )
+        if self.neural is not None and getattr(self.neural, "gemini_api_key", None):
+            fallback.request_words = ""
+        return fallback
 
 
 __all__ = [

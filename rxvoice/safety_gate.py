@@ -54,6 +54,8 @@ from .nlu_extractor import (
     ScalarQty,
     StrengthSpec,
     _SPOKEN_REACTION_RE,
+    extract_all_rx_ids,
+    _id_token,
     has_spoken_reaction_disclosure,
     clean_disfluencies,
     compare_quantities,
@@ -72,6 +74,7 @@ VALID_SAFETY_ACTIONS: FrozenSet[str] = frozenset({
     "clarify_product",
     "eligibility_info",
     "refill_confirmed",
+    "receipt_replay",
     "refill_requested",
     "confirm_refill",
     "dosage_info",
@@ -101,6 +104,7 @@ DEFAULT_OFFER_TTL_SEC = 180.0
 
 _TERMINAL_ACTIONS: FrozenSet[str] = frozenset({
     "refill_confirmed",
+    "receipt_replay",
     "refill_requested",
     "dosage_info",
     "status_info",
@@ -138,6 +142,22 @@ class SafetyDecision:
     critical_tokens: List[str] = field(default_factory=list)
     telemetry: Optional[TurnTelemetry] = None
     transfer_state: Optional[str] = None
+    receipt_id: Optional[str] = None
+    offer_id: Optional[str] = None
+
+
+@dataclass
+class _Receipt:
+    """Private, short-lived playback snapshot. No fulfillment capability."""
+    receipt_id: str
+    patient_id: str
+    call_id: str
+    incarnation_id: str
+    require_auth: bool
+    deadline: float
+    text: str
+    tokens: tuple[str, ...]
+    failed: bool = False
 
 
 @dataclass
@@ -180,6 +200,7 @@ class CallSession:
     pending_intent: Optional[str] = None
     clarification_until: float = 0.0
     needs_product_details: bool = False
+    products: tuple[str, ...] = ()
     pending_rx_id: Optional[str] = None
     pending_drug: Optional[str] = None
     pending_action: Optional[str] = None
@@ -191,6 +212,46 @@ class CallSession:
     turn_seq: int = 0
     active_offer: Optional[OfferToken] = None
     _pending_frame: Optional[NLUFrame] = field(default=None, repr=False)
+    _receipt: Optional[_Receipt] = field(default=None, repr=False)
+
+
+def record_delivery(session: CallSession, decision: SafetyDecision, delivered: bool) -> bool:
+    """Acknowledge actual playback, never synthesis. Ignore stale callbacks."""
+    if decision.offer_id and session.active_offer and session.active_offer.offer_id == decision.offer_id:
+        if not delivered:
+            _clear_pending_session(session)
+        return True
+    snapshot = session._receipt
+    if not snapshot or snapshot.receipt_id != decision.receipt_id:
+        return False
+    if delivered:
+        session._receipt = None
+    else:
+        snapshot.failed = True
+    return True
+
+
+def recover_receipt(session: CallSession, patient_id: str, store: PharmacyMemoryStore) -> Optional[SafetyDecision]:
+    """Repeat only the last unacknowledged result within its authorized call."""
+    snapshot = session._receipt
+    if not snapshot or session.active_offer or session.pending_action:
+        return None
+    if (snapshot.patient_id != patient_id or session.bound_patient_id != patient_id
+            or snapshot.call_id != session.call_id or snapshot.incarnation_id != session.incarnation_id
+            or time.monotonic() >= snapshot.deadline or not session.authenticated):
+        session._receipt = None
+        return None
+    if snapshot.require_auth:
+        try:
+            authorized = store.is_call_authorized(session.call_id, patient_id, store.refresh_patient(patient_id))
+        except StoreBusyError:
+            return None
+        if not authorized:
+            session._receipt = None
+            return None
+    return SafetyDecision(action="receipt_replay", response_text=snapshot.text,
+                          critical_tokens=list(snapshot.tokens), receipt_id=snapshot.receipt_id)
+
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +674,7 @@ def _clear_pending_session(session: Optional[CallSession], reset_stalls: bool = 
     session._pending_frame = None
     session.clarification_until = 0.0
     session.needs_product_details = False
+    session.products = ()
     if reset_stalls:
         session.consecutive_stalls = 0
 
@@ -717,7 +779,7 @@ def _build_resumed_frame_from_session(session: CallSession) -> NLUFrame:
             preemption_flags=list(saved.preemption_flags),
             reported_allergy_or_reaction=saved.reported_allergy_or_reaction,
             form_role=saved.form_role, original=saved.original, product_count=saved.product_count,
-            uncertain=saved.uncertain, inquiry_only=saved.inquiry_only,
+            uncertain=saved.uncertain, inquiry_only=saved.inquiry_only, request_words=saved.request_words,
         )
     return NLUFrame(
         cleaned_text="",
@@ -1142,6 +1204,13 @@ def process_caller_request(
         dtmf_digit=dtmf_digit,
         is_final=is_final,
     )
+    if session is not None and decision.action in ("refill_confirmed", "refill_requested"):
+        decision.receipt_id = str(uuid.uuid4())
+        session._receipt = _Receipt(
+            decision.receipt_id, patient_id, session.call_id, session.incarnation_id,
+            require_auth, time.monotonic() + DEFAULT_OFFER_TTL_SEC, decision.response_text,
+            tuple(decision.critical_tokens),
+        )
     if telemetry is not None:
         if gate_clock[0] is not None:
             telemetry.safety_gates_ms += (time.perf_counter() - gate_clock[0]) * 1000.0
@@ -1184,6 +1253,7 @@ def _process_caller_request_core(
         if session.bound_patient_id is not None and session.bound_patient_id != patient_id:
             store.revoke_call(session.call_id)
             session.authenticated = False
+            session._receipt = None
             session.auth_failures = 0
             _clear_pending_session(session, reset_stalls=True)
         session.bound_patient_id = patient_id
@@ -1196,6 +1266,11 @@ def _process_caller_request_core(
             # Only complete keypad sequences from the transport, never individual confirmation keys.
             raw_transcript = "RX-" + dtmf_digit
             nlu = DeterministicNLUExtractor(kg=kg)
+        elif dtmf_digit is None and is_final:
+            # An exact identifier reply supplies a slot, never a new action.
+            ids = extract_all_rx_ids(raw_transcript)
+            if len(ids) == 1 and _id_token(raw_transcript) == _id_token(ids[0]):
+                nlu = DeterministicNLUExtractor(kg=kg)
     prev_pending_action = session.pending_action if session is not None else None
 
     # -----------------------------------------------------------------------
@@ -1211,6 +1286,8 @@ def _process_caller_request_core(
                 playback_gate.interrupt("emergency")
             except Exception:
                 pass
+        if session is not None:
+            session._receipt = None
         if store.get_patient(patient_id) is not None:
             store.write_audit_log_async(patient_id, "", em.action.upper(), em.matched_rule)
         _clear_pending_session(session, reset_stalls=True)
@@ -1392,7 +1469,7 @@ def _process_caller_request_core(
         if dtmf_digit is not None and (raw_transcript.strip() or dtmf_digit not in ("1","2")):
             _clear_pending_session(session)
             return ExtractedRequest(raw_transcript,"cancel",None,None,[]), SafetyDecision(
-                action="cancelled", response_text="I cancelled that request because the inputs were unclear. No refill was submitted.", critical_tokens=[])
+                action="cancelled", response_text="I got two different answers, so I stopped. Nothing was submitted.", critical_tokens=[])
         if dtmf_digit == "2":
             _clear_pending_session(session, reset_stalls=True)
             req = ExtractedRequest(raw_transcript, "cancel", offer.rx_id, offer.drug_name, [])
@@ -1400,7 +1477,7 @@ def _process_caller_request_core(
                 action="cancelled",
                 rx_id=offer.rx_id,
                 drug_name=offer.drug_name,
-                response_text="Understood, I have cancelled that refill request. Let me know if you need anything else.",
+                response_text="I cancelled that request. What else can I help with?",
                 critical_tokens=[],
             )
         if dtmf_digit == "1" or _is_closed_voice_confirmation(raw_transcript):
@@ -1470,6 +1547,7 @@ def _process_caller_request_core(
                         )
                 except StoreBusyError:
                     commit = {"ok": False, "reason": "store_busy"}
+                products = session.products
                 _clear_pending_session(session, reset_stalls=True)
                 req = ExtractedRequest(raw_transcript, "refill", offer.rx_id, offer.drug_name, [])
                 if not commit.get("ok"):
@@ -1480,15 +1558,32 @@ def _process_caller_request_core(
                         drug=rx_row["drug_name"],
                         strength=rx_row["strength"],
                     )
-                return req, _format_sink_success(commit.get("action", "refill_confirmed"), commit, rx_row)
+                done = _format_sink_success(commit.get("action", "refill_confirmed"), commit, rx_row)
+                # A reminder is never an offer. Each product requires a fresh request.
+                if offer.drug_name in products:
+                    remaining = tuple(x for x in products if x != offer.drug_name)
+                    if remaining:
+                        session.products = remaining
+                        session.clarification_until = time.monotonic() + 60
+                        done.response_text += (
+                            f" You also mentioned {remaining[0]}. To continue, say refill "
+                            "with its name and strength.")
+                        done.critical_tokens = [*done.critical_tokens, remaining[0]]
+                return req, done
         # Any non-confirmation destroys the pending offer
-        session.active_offer = None
-        session.pending_action = None
+        _clear_pending_session(session)
+
+    if (session and session._receipt and session._receipt.failed and not resumed_from_mfa
+            and ((dtmf_digit == "1" and not raw_transcript.strip())
+                 or (dtmf_digit is None and _is_closed_voice_confirmation(raw_transcript)))):
+        replay = recover_receipt(session, patient_id, store)
+        if replay:
+            return ExtractedRequest("", "unknown", None, None, []), replay
 
     if dtmf_digit is not None and not raw_transcript.strip() and not resumed_from_mfa:
         waiting = session is not None and session.pending_action == "clarify_product"
         message = ("Please read the medication name and strength from the label."
-                   if waiting else "There is nothing waiting for confirmation. How can I help?")
+                   if waiting else "Nothing is waiting for confirmation. What would you like to do?")
         return ExtractedRequest("", "unknown", None, None, []), SafetyDecision(
             action="clarify_product" if waiting else "clarify_intent",
             response_text=message, critical_tokens=[])
@@ -1860,6 +1955,7 @@ def _process_caller_request_core(
 
     patient_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
 
+    products = session.products if session and time.monotonic() < session.clarification_until else ()
     needs_details = False
     pending_question = prev_pending_action=="clarify_product" and session is not None
     if pending_question:
@@ -1867,17 +1963,33 @@ def _process_caller_request_core(
         needs_details = session.needs_product_details and not (
             frame.requested_strength and frame.target_drugs and not frame.has_invalid_quantity)
         _clear_pending_session(session)
-        if followup=="early_inquiry" and frame.intent=="refill":
-            frame.inquiry_only=True
+        if followup in ("status", "early_inquiry") and frame.intent in ("unknown", "refill"):
+            frame.intent = followup
+            frame.inquiry_only = True
         if followup and frame.intent=="unknown" and not frame.preemption_flags and (
                 frame.rx_id or frame.target_drugs):
             frame.intent=followup
         require_confirmation=True
     prompt = None
-    if needs_details and frame.intent in ("refill","unknown"):
+    words = frame.request_words
+    if words is not None:
+        require_confirmation = True
+    # Only reuse the initial request for a known member of its product set.
+    selected = (pending_question and followup == "refill" and len(frame.target_drugs) == 1
+                and kg.canonicalize(frame.target_drugs[0]) in products
+                and not frame.preemption_flags and not frame.uncertain
+                and not needs_details and not raw_transcript.rstrip().endswith("?"))
+    unsupported = (not selected and frame.intent == "refill" and words is not None and
+                   (not words.strip() or words.strip().casefold() not in raw_transcript.casefold())
+                   and not (pending_question and frame.inquiry_only))
+    if unsupported:
+        prompt = "Are you checking availability or asking for a refill? Please say which and give the prescription number."
+    elif needs_details and frame.intent in ("refill","unknown"):
         prompt="Please give both the medication name and strength from the label, or say pharmacist."
     elif frame.intent=="past":
         prompt="Are you calling to check a previous pickup or request something new?"
+    elif frame.intent == "status" and not frame.rx_id and not frame.target_drugs and not frame.layman_symptom_or_class:
+        prompt = "Which prescription should I check? Say its number or enter it on the keypad."
     elif frame.intent in ("status", "dosage_info") and frame.form_role in (
             "unresolved", "additional", "conflict"):
         prompt = "Which medication are you asking about? Please read its name and form from the label."
@@ -1885,12 +1997,12 @@ def _process_caller_request_core(
         prompt="Are you checking a prescription or asking to change its form?"
     elif frame.intent in ("refill","unknown","early_inquiry"):
         if len(frame.all_rx_ids)>1:
-            prompt="I heard two prescription numbers. Say one number or enter it on the keypad."
+            prompt="I heard more than one number. Which one should I check? Say it or use the keypad."
         elif frame.form_role=="conflict":
             prompt="I heard a correction. Which one prescription would you like to refill?"
         elif frame.product_count>1:
             if frame.quantity_exprs:
-                prompt="Let's handle one at a time. Say the first medication name and strength together."
+                prompt="Which one should we start with? Please say its name and strength."
             else:
                 prompt="Let's take these one at a time. Which prescription should we start with?"
         elif frame.form_role=="change":
@@ -1904,14 +2016,19 @@ def _process_caller_request_core(
             prompt="Please say the medication name and strength together, as printed on the label."
     if prompt:
         _clear_pending_session(session)
-        if session and frame.form_role!="change" and frame.intent in ("refill","early_inquiry"):
+        if session and not unsupported and frame.form_role!="change" and frame.intent in ("refill","early_inquiry","status"):
             session.pending_action="clarify_product"
-            session.pending_intent="early_inquiry" if frame.inquiry_only else frame.intent
+            session.pending_intent = frame.intent
             session.needs_product_details = needs_details or (
                 (frame.product_count>1 and bool(frame.quantity_exprs)) or
                 frame.form_role=="unresolved" or
                 (frame.uncertain and len(frame.all_rx_ids)<2 and frame.product_count<=1))
             session.clarification_until=time.monotonic()+60
+            if session.pending_intent == "refill" and frame.product_count > 1:
+                known = [kg.canonicalize(t) for t in frame.target_drugs]
+                session.products = tuple(dict.fromkeys(t for t in known if t in patient_rx_drugs))
+            elif needs_details:
+                session.products = products
         return ExtractedRequest(frame.cleaned_text,frame.intent,frame.rx_id,None,frame.target_drugs), SafetyDecision(
             action="clarify_product",response_text=prompt,critical_tokens=[])
     with StageTimer(telemetry, "kg_resolve_ms"):
@@ -2806,15 +2923,13 @@ def _process_caller_request_core(
         if issue:
             return req, _format_sink_failure(issue["reason"],issue,rx_code=rx_code,drug=drug,strength=strength)
         return req, SafetyDecision(action="eligibility_info",rx_id=rx_code,drug_name=drug,
-            response_text="The timing check passed. Nothing was submitted. To request a refill, say refill and the prescription number.",
+            response_text="You can request a refill now. I haven't submitted anything. To go ahead, say refill and the prescription number.",
             critical_tokens=[])
     if require_confirmation or is_fuzzy_only:
         if session is not None:
-            pb_gen = (
-                playback_gate.generation
-                if (playback_gate is not None and hasattr(playback_gate, "generation"))
-                else 0
-            )
+            session._receipt = None
+            pb_gen = (playback_gate.begin_playback() if hasattr(playback_gate, "begin_playback")
+                      else getattr(playback_gate, "generation", 0))
             req_pb_gate = playback_gate is not None
             offer = OfferToken(
                 offer_id=str(uuid.uuid4()),
@@ -2838,13 +2953,15 @@ def _process_caller_request_core(
                 min_elapsed_pct=min_elapsed_pct,
             )
             session.active_offer = offer
+            session.products = products if drug in products else ()
         dec = SafetyDecision(
             action="confirm_refill",
+            offer_id=offer.offer_id if session is not None else None,
             rx_id=rx_code,
             drug_name=drug,
             response_text=(
-                f"I found prescription {rx_code} for {drug} {strength}, {sig_text}. "
-                "Say confirm refill or press 1. To cancel, say cancel or press 2."
+                f"I found {drug} {strength}, prescription {rx_code}. {sig_text}. "
+                "Say confirm refill or press 1. Say cancel or press 2."
             ),
             critical_tokens=[rx_code, drug, strength],
         )

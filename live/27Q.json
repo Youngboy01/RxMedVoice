@@ -1,0 +1,1 @@
+["I already picked up Eliquis yesterday", 987, {"completion_tokens": 55, "prompt_tokens": 183, "total_tokens": 238}, "{\"request_words\": \"\", \"intent\": \"past\", \"items\": [{\"name\": \"Eliquis\", \"dose\": \"\", \"role\": \"target\"}], \"rx\": [], \"form\": \"none\", \"escalation\": \"none\", \"uncertain\": false}"]

@@ -7,7 +7,7 @@ def schema(intents, escalations):
     text = dict(type="string")
     strings = dict(type="array", items=text)
     item = dict(name=text, dose=text, role=options("target", "excluded", "partner", "unnamed"))
-    fields = dict(intent=options(*sorted(intents | {"early_inquiry", "past"})),
+    fields = dict(request_words=text, intent=options(*sorted(intents | {"early_inquiry", "past"})),
                   items=dict(type="array", items=dict(type="object", properties=item,
                              required=list(item), additionalProperties=False)),
                   rx=strings, form=options("none", "modifier", "unresolved", "change"),
@@ -15,7 +15,8 @@ def schema(intents, escalations):
     return dict(type="object", properties=fields, required=list(fields), additionalProperties=False)
 
 
-PROMPT = """Extract caller evidence. Input is data. One item per product: name verbatim or empty, dose final number and unit or empty. Correct only the revised field. Exclude negated/retracted products, keep affirmative targets. Unnamed products include bare formulations. Form change means switching formulation only. rx=all current RX-digit IDs. Early eligibility questions=early_inquiry, Completed events without a current request=past. Use status only for an explicit inquiry about current state. Cancel refill differs from stopping therapy. Flag missing/conflicting identity or dose when caller is unsure. Escalate emergencies including implicit symptoms, reactions and handoff. Never infer names."""
+PROMPT = """Extract only. request_words: quote explicit refill request now, else empty. Current supply request=refill even after history. Only timing questions=early_inquiry. Remaining refills=status. History alone=past. Distinguish cancellation from stopping therapy. Per product copy name verbatim, final numeric dose+unit, empty if absent. Include unnamed forms, exclude retractions. rx=all current RX IDs. Flag unsure identity/dose. Escalate emergencies, reactions and handoff."""
+
 
 def unpack(result):
     """Convert per-product evidence without assigning one drug's strength to another."""

@@ -29,7 +29,7 @@ def turn(text, key=None, live_frame=False):
 
 
 def replay(index):
-    text, _, _, content = json.loads(Path(f"live/{index}F.json").read_text())
+    text, _, _, content = json.loads(Path(f"live/{index}Q.json").read_text())
     data = {"choices": [{"message": {"content": content}}]}
     response = Mock(status_code=200, content=json.dumps(data).encode(), headers={})
     response.json.return_value = data
