@@ -267,6 +267,11 @@ class NLUFrame:
     has_invalid_quantity: bool = False
     preemption_flags: List[str] = field(default_factory=list)
     reported_allergy_or_reaction: bool = False
+    form_role: str = "none"
+    uncertain: bool = False
+    original: str = ""
+    inquiry_only: bool = False
+    product_count: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -748,6 +753,14 @@ def clean_disfluencies(transcript: str) -> str:
     matches = list(_EDIT_MARKER_RE.finditer(text))
     if matches:
         corrected_tail = re.sub(r"^[,\.\?!;—–\-\s]+", "", text[matches[-1].end() :]).strip()
+        # For an explicit scalar-to-scalar edit, replace only the prior quantity.
+        before = text[:matches[-1].start()].rstrip(" ,;")
+        replacement = _QTY_SEQ_RE.fullmatch(corrected_tail.rstrip(".!?"))
+        if replacement and replacement["u1"] and not replacement["u2"] and len(matches)==1:
+            prior = [m for m in _QTY_SEQ_RE.finditer(before) if m["u1"]]
+            if len(prior)==1 and prior[0].end()==len(before) and not prior[0]["u2"] and (
+                    _canon_unit_and_dim(prior[0]["u1"]) == _canon_unit_and_dim(replacement["u1"])):
+                return before[:prior[0].start()] + corrected_tail
         if corrected_tail and not _NON_CONTENT_TAIL_RE.match(corrected_tail):
             if not re.search(r"\b(refill|renew|take|dose|dosage|status|check)\b", corrected_tail, re.I):
                 prefix = text[: matches[0].start()]
@@ -790,7 +803,12 @@ def extract_all_rx_ids(text: str, patient_rx_ids: Optional[List[str]] = None) ->
     if not text:
         return []
     # Reject non-ASCII digits attached to letters/hyphens (e.g. "RX-４０９２")
-    normalized = _normalize_spoken_rx_digits(text)
+    # Prevent digit normalization joining a spoken strength to a complete Rx.
+    def split_quantity(m):
+        if m["u1"] and m.start() and text[:m.start()].rstrip(" ,")[-1:].isdigit():
+            return "; " + m.group()
+        return m.group()
+    normalized = _normalize_spoken_rx_digits(_QTY_SEQ_RE.sub(split_quantity,text))
     found: List[str] = []
     seen_upper: Set[str] = set()
 
@@ -865,6 +883,10 @@ def extract_all_rx_ids(text: str, patient_rx_ids: Optional[List[str]] = None) ->
             _add(f"RX-{digits}")
 
     return found
+
+
+def _id_token(value: str) -> str:
+    return "".join(c for c in value.casefold() if c.isalnum())
 
 
 def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Optional[str]:
@@ -1380,7 +1402,7 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
                 r"what\s+if\s+i\s+(?:take|drink|eat|have|use)|"
                 r"take)\b.*\b(?:with|while\s+(?:taking|on)|when\s+taking|on)\s+"
                 r"(?!(?:(?:my|the|some|an?)\s+)?(?:(?:heavy|light|small|large|full|cold|warm|hot)\s+)?"
-                r"(?:food|water|meals?|breakfast|lunch|dinner|empty\s+stomach)\b)"
+                r"(?:food|(?:glass of )?water|meals?|breakfast|lunch|dinner|empty\s+stomach)\b)"
                 r"(?:(?:my|the|some|an?)\s+)?(?:it\b|st\.?\s+john|[a-zA-Z]{3,})",
                 masked,
             )
@@ -2021,6 +2043,9 @@ class DeterministicNLUExtractor:
         all_rx_ids = extract_all_rx_ids(cleaned, patient_rx_ids=patient_rx_ids)
         rx_id = all_rx_ids[0] if all_rx_ids else None
         intent, preemption_flags = detect_intent_with_flags(cleaned)
+        # Offline requests to obtain supply early can only access a read-only path.
+        if intent == "unknown" and re.search(r"\b(?:pick up|collect)\b.+\bearly\b",cleaned,re.I):
+            intent = "early_inquiry"
         if intent == "unknown" and prior_intent in VALID_INTENTS:
             intent = prior_intent
 
@@ -2041,6 +2066,10 @@ class DeterministicNLUExtractor:
 
         if self.kg is not None:
             drug_mentions = scan_drug_mentions(cleaned, self.kg, patient_rx_drugs=patient_rx_drugs)
+            # An explicit ID is already accounted for. Do not count its token as an OOV drug.
+            id_tokens = {_id_token(code) for code in all_rx_ids}
+            drug_mentions = [m for m in drug_mentions if not (
+                m.kind == "oov_candidate" and _id_token(m.surface) in id_tokens)]
             all_drugs: List[str] = []
             seen_d: Set[str] = set()
             for dm in drug_mentions:
@@ -2095,6 +2124,7 @@ class DeterministicNLUExtractor:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return NLUFrame(
             cleaned_text=cleaned,
+            original=raw_transcript,
             intent=intent,
             emergency_signal=(intent == "emergency"),
             handoff_requested=(intent == "handoff"),
@@ -2483,6 +2513,24 @@ class NeuralNLUExtractor:
         if not isinstance(parsed, dict):
             return None
 
+        if "items" in parsed:
+            from .semantic import unpack
+            parsed = unpack(parsed)
+
+        if "names" in parsed:
+            strength = parsed["strength"].strip().lower()
+            match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([a-z%]+)",strength)
+            esc = parsed["escalation"]
+            return NLUFrame("", parsed["intent"], source=provider, latency_ms=latency_ms,
+                rx_id=next(iter(parsed["rx"]),None), all_rx_ids=parsed["rx"],
+                target_drugs=parsed["names"], negated_drugs=parsed["negated"],
+                co_drugs_asked=parsed["other"], form_role=parsed["form"],
+                clinical_escalation=esc, emergency_signal=esc.startswith("emergency"),
+                handoff_requested=esc=="pharmacist_handoff" or parsed["intent"]=="handoff",
+                product_count=len(parsed["names"]),
+                uncertain=parsed["uncertain"] or bool(strength and not match),
+                requested_strength=StrengthSpec(float(match[1]),match[2]) if match else None)
+
         # Strict type & finiteness checks (C4)
         raw_em = parsed.get("emergency_signal", False)
         em_sig = raw_em if isinstance(raw_em, bool) else False
@@ -2693,10 +2741,11 @@ class NeuralNLUExtractor:
                 "Authorization": f"Bearer {self.gemini_api_key}",
                 "Content-Type": "application/json",
             }
+            from .semantic import PROMPT, schema
             gemini_payload = {
                 "model": self.gemini_model,
                 "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": PROMPT},
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": 0.0,
@@ -2705,9 +2754,9 @@ class NeuralNLUExtractor:
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
-                        "name": "rxvoice_nlu_frame",
+                        "name": "request",
                         "strict": True,
-                        "schema": NLU_JSON_SCHEMA,
+                        "schema": schema(VALID_INTENTS,VALID_ESCALATION_ROUTES),
                     },
                 },
             }
@@ -2902,7 +2951,7 @@ def post_validate_nlu_frame(
 
     # 2. Strict enum, bool & finiteness guards
     neural_intent = frame.intent.strip().lower() if isinstance(frame.intent, str) else "unknown"
-    if neural_intent not in VALID_INTENTS:
+    if neural_intent not in VALID_INTENTS | {"early_inquiry","past"}:
         neural_intent = "unknown"
 
     raw_conf = frame.confidence
@@ -2985,15 +3034,47 @@ def post_validate_nlu_frame(
     neg_canons = {_canon_for_dedup(d) for d in final_negated}
 
     merged_targets = list(dict.fromkeys(neural_targets + det.target_drugs))
-    final_targets = [d for d in merged_targets if _canon_for_dedup(d) not in neg_canons]
+    final_targets = []
+    id_tokens = {_id_token(code) for code in det.all_rx_ids}
+    seen = set(neg_canons)
+    for term in merged_targets:
+        if _id_token(term) in id_tokens:
+            continue
+        canonical = _canon_for_dedup(term)
+        if canonical not in seen:
+            final_targets.append(term)
+            seen.add(canonical)
+    from .knowledge_graph import _DOSAGE_FORM_TOKENS
+    form_terms = set(_DOSAGE_FORM_TOKENS) | {"liquid"}
+    role = frame.form_role
+    # Preserve an unnamed product as a question; never delete a possible second request.
+    words = set(_build_transcript_tokens(cleaned_text))
+    if any(m.kind=="oov_candidate" and m.surface.lower() in form_terms for m in det.drug_mentions):
+        role="unresolved"
+    if role=="change" and not words.intersection(form_terms) and det.requested_strength and (
+            frame.requested_strength and frame.requested_strength.value==det.requested_strength.value
+            and _UNIT_ALIASES.get(frame.requested_strength.unit)==det.requested_strength.unit
+            and _EDIT_MARKER_RE.search(raw_transcript)):
+        role="none"
+    if role=="modifier" and not neural_targets:
+        role="unresolved"
+
 
     merged_co = list(dict.fromkeys(neural_co + det.co_drugs_asked))
     final_co = [d for d in merged_co if _canon_for_dedup(d) not in neg_canons]
 
     # 6. Monotonic Intent Reconciler (C4)
     intent = neural_intent
-    if intent == "refill":
-        if det.intent in _CONFLICTING_DETERMINISTIC_INTENTS:
+    if intent=="refill" and frame.uncertain and det.intent=="dosage_info":
+        intent="unknown"
+    elif intent == "refill":
+        if det.intent == "cancel" and neural_targets and neural_negated and (
+                {_canon_for_dedup(t) for t in neural_targets}.isdisjoint(
+                    {_canon_for_dedup(t) for t in neural_negated})):
+            # No inferred authorization when clause scope is disputed.
+            intent = "unknown"
+            role = "conflict"
+        elif det.intent in _CONFLICTING_DETERMINISTIC_INTENTS:
             intent = det.intent
         elif det.preemption_flags or confidence < 0.70:
             intent = "unknown"
@@ -3028,6 +3109,9 @@ def post_validate_nlu_frame(
         has_invalid_quantity=det.has_invalid_quantity,
         preemption_flags=det.preemption_flags,
         reported_allergy_or_reaction=det.reported_allergy_or_reaction,
+        original=raw_transcript, form_role=role, product_count=frame.product_count,
+        inquiry_only=det.intent=="early_inquiry" or neural_intent=="early_inquiry",
+        uncertain=frame.uncertain or len(frame.all_rx_ids)>1,
     )
 
 
