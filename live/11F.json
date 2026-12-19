@@ -1,0 +1,1 @@
+["Refill Eliquis RX-4092 five mg, sorry, two point five milligrams", 965, {"completion_tokens": 62, "prompt_tokens": 155, "total_tokens": 217}, "{\"intent\": \"refill\", \"items\": [{\"name\": \"Eliquis\", \"dose\": \"2.5 mg\", \"role\": \"target\"}], \"rx\": [\"RX-4092\"], \"form\": \"none\", \"escalation\": \"none\", \"uncertain\": false}"]
