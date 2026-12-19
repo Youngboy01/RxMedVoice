@@ -53,6 +53,8 @@ from .nlu_extractor import (
     RatioQty,
     ScalarQty,
     StrengthSpec,
+    _SPOKEN_REACTION_RE,
+    has_spoken_reaction_disclosure,
     clean_disfluencies,
     compare_quantities,
     detect_intent,
@@ -369,14 +371,8 @@ _ER_LOCATION_MASK_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Spoken allergy / adverse reaction disclosure guard (C11)
-_SPOKEN_REACTION_DISCLOSURE_RE = re.compile(
-    r"\b(?:i\s+am|i'?m)\s+allergic\s+to\b|"
-    r"\b(?:made|making)\s+(?:my|me)\s+(?:face|lip|lips|throat|tongue|skin|eyes?)?\s*"
-    r"(?:puff\s+up|swell(?:\s+up)?|itch(?:y)?|break\s+out|dizzy|sick|nauseous|rash)\b|"
-    r"\b(?:broke\s+out(?:\s+in)?|having\s+a\s+reaction|gave\s+me\s+(?:a\s+)?(?:rash|hives))\b",
-    re.IGNORECASE,
-)
+# Spoken allergy / adverse reaction disclosure guard (C11 — single source of truth)
+_SPOKEN_REACTION_DISCLOSURE_RE = _SPOKEN_REACTION_RE
 
 # Pre-write M5 clinical SIG completeness guard
 _UNSPEAKABLE_SIG_RATE_RE = re.compile(r"/(?:kg|m2|m\^2)\b|\b\d+:\d{3,}\b", re.IGNORECASE)
@@ -1697,33 +1693,9 @@ def _process_caller_request_core(
             transfer_state="requested",
         )
 
-    if frame.reported_allergy_or_reaction or _SPOKEN_REACTION_DISCLOSURE_RE.search(raw_transcript or ""):
-        # Spoken allergy / adverse reaction preemption (C11): never mutate allergies, never refill!
-        if store.get_patient(patient_id) is not None:
-            store.write_audit_log_async(
-                patient_id,
-                frame.rx_id or "",
-                "REPORTED_REACTION_RECONCILIATION",
-                "spoken_reaction_or_allergy",
-            )
-        _clear_pending_session(session, reset_stalls=True)
-        req = ExtractedRequest(
-            cleaned_text=frame.cleaned_text,
-            intent=frame.intent,
-            rx_id=frame.rx_id,
-            drug_name=frame.target_drugs[0] if frame.target_drugs else None,
-            ambiguous_drugs=list(frame.target_drugs),
-        )
-        return req, SafetyDecision(
-            action="pharmacist_handoff",
-            rx_id=frame.rx_id,
-            response_text=(
-                "Because you mentioned a possible allergy or reaction, I have not processed any refill. "
-                "I am requesting a pharmacist to review this with you right away."
-            ),
-            critical_tokens=[],
-            transfer_state="requested",
-        )
+    _spoken_reaction_hit = bool(
+        frame.reported_allergy_or_reaction or has_spoken_reaction_disclosure(raw_transcript or "")
+    )
 
     # -----------------------------------------------------------------------
     # Gate 3: Authoritative SQLite Freshness Sync, Provenance Resolution,
@@ -1746,6 +1718,24 @@ def _process_caller_request_core(
             store.revoke_call(session.call_id)
             session.authenticated = False
             _clear_pending_session(session, reset_stalls=True)
+        if _spoken_reaction_hit:
+            req = ExtractedRequest(
+                cleaned_text=frame.cleaned_text,
+                intent=frame.intent,
+                rx_id=frame.rx_id,
+                drug_name=frame.target_drugs[0] if frame.target_drugs else None,
+                ambiguous_drugs=list(frame.target_drugs),
+            )
+            return req, SafetyDecision(
+                action="pharmacist_handoff",
+                rx_id=frame.rx_id,
+                response_text=(
+                    "Because you mentioned a possible allergy or reaction, I have not processed any refill. "
+                    "I am requesting a pharmacist to review this with you right away."
+                ),
+                critical_tokens=[],
+                transfer_state="requested",
+            )
         req = ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, None, list(frame.target_drugs))
         return req, SafetyDecision(
             action="not_found",
@@ -1771,6 +1761,76 @@ def _process_caller_request_core(
         store.revoke_call(ephemeral_auth_call_id)
 
     assert kg is not None
+
+    if _spoken_reaction_hit:
+        # Preserve chart-confirmed Gate 4a blocked_allergy precedence (e.g., P-102
+        # "I have a penicillin allergy, can I take Augmentin?") ONLY AFTER Gate 3
+        # auth, identity-digest verification, and fresh SQLite refresh succeed (C6/C7).
+        if frame.intent != "status":
+            _reac_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
+            _reac_candidates: List[str] = []
+            for _raw_d in list(frame.target_drugs) + list(frame.co_drugs_asked):
+                _kind, _names = kg.resolve_term(_raw_d, patient_rx_drugs=_reac_rx_drugs)
+                if _kind == "resolved" and _names:
+                    _reac_candidates.append(_names[0])
+                elif _raw_d:
+                    _reac_candidates.append(_raw_d)
+            _reac_matched_rx = None
+            if frame.rx_id:
+                for _rx in ctx.prescriptions:
+                    if _rx["rx_id"].upper() == frame.rx_id.upper():
+                        _reac_matched_rx = _rx
+                        _reac_candidates.append(_rx["drug_name"])
+                        break
+            if _reac_candidates:
+                _allergy_hit = _evaluate_allergy_veto(
+                    kg=kg,
+                    ctx=ctx,
+                    intent=frame.intent,
+                    candidate_drugs=_reac_candidates,
+                    matched_rx=_reac_matched_rx,
+                    allow_unprofiled_profile_check=True,
+                )
+                if _allergy_hit is not None:
+                    _dec_allergy, _allergy_drug = _allergy_hit
+                    _clear_pending_session(session, reset_stalls=True)
+                    req = ExtractedRequest(
+                        cleaned_text=frame.cleaned_text,
+                        intent=frame.intent,
+                        rx_id=_dec_allergy.rx_id or frame.rx_id,
+                        drug_name=_allergy_drug,
+                        ambiguous_drugs=list(frame.target_drugs),
+                    )
+                    return req, _finalize_session_decision(
+                        session, prev_pending_action, frame, _dec_allergy, best_drug=_allergy_drug
+                    )
+
+        # Spoken allergy / adverse reaction preemption (C11): never mutate allergies, never refill!
+        store.write_audit_log_async(
+            patient_id,
+            frame.rx_id or "",
+            "REPORTED_REACTION_RECONCILIATION",
+            "spoken_reaction_or_allergy",
+        )
+        _clear_pending_session(session, reset_stalls=True)
+        req = ExtractedRequest(
+            cleaned_text=frame.cleaned_text,
+            intent=frame.intent,
+            rx_id=frame.rx_id,
+            drug_name=frame.target_drugs[0] if frame.target_drugs else None,
+            ambiguous_drugs=list(frame.target_drugs),
+        )
+        return req, SafetyDecision(
+            action="pharmacist_handoff",
+            rx_id=frame.rx_id,
+            response_text=(
+                "Because you mentioned a possible allergy or reaction, I have not processed any refill. "
+                "I am requesting a pharmacist to review this with you right away."
+            ),
+            critical_tokens=[],
+            transfer_state="requested",
+        )
+
     patient_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
 
     with StageTimer(telemetry, "kg_resolve_ms"):
@@ -2364,6 +2424,11 @@ def _process_caller_request_core(
                             f"I do not have verified interaction data for {drug} with {cd}. "
                             "Please check with your pharmacist before taking them together."
                         )
+        elif intent == "interaction_query":
+            guidance_parts.append(
+                f"I could not identify a verified interaction partner to check against {drug}. "
+                "Please check with your pharmacist before taking it with another medication, supplement, or food."
+            )
 
         guidance = " ".join(guidance_parts).strip()
 

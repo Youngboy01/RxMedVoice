@@ -14,7 +14,9 @@ Covers:
 import json
 import logging
 import os
+import shutil
 import sys
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -25,7 +27,10 @@ import requests
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+from rxvoice.build_data import DATA_DIR, init_sqlite_db
+from rxvoice.gradium_bridge import verify_caller_stt
 from rxvoice.knowledge_graph import PharmacyKG
+from rxvoice.memory_store import PharmacyMemoryStore
 from rxvoice.nlu_extractor import (
     DEFAULT_GEMINI_MODEL,
     DEFAULT_NVIDIA_MODEL,
@@ -34,6 +39,7 @@ from rxvoice.nlu_extractor import (
     NLUFrame,
     NeuralNLUExtractor,
     StrengthSpec,
+    _NGRAM_BOUNDARY_STOPWORDS,
     _ProviderCircuitBreaker,
     clean_disfluencies,
     detect_intent,
@@ -41,7 +47,9 @@ from rxvoice.nlu_extractor import (
     extract_rx_id,
     post_validate_nlu_frame,
     resolve_drugs,
+    scan_drug_mentions,
 )
+from rxvoice.safety_gate import process_caller_request
 
 
 def _mock_openai_response(frame_dict: dict, status_code: int = 200, headers: dict | None = None) -> MagicMock:
@@ -224,6 +232,198 @@ class TestDeterministicBugFixes(unittest.TestCase):
         )
         self.assertEqual(best, "apixaban")
         self.assertIn("apixaban", all_drugs)
+
+    def test_live_asr_self_repair_oov_and_ngram_boundary_guards(self):
+        # 1. Exact Probe 2 Gradium STT replay: self-repair homophone ("weight. No,") & sentence-boundary pivot
+        script = "Refill my warfarin—wait no, Eliquis 2.5 mg."
+        stt = "Refill my warfare and weight. No, Eliquiz 2.5 milligrams."
+        self.assertEqual(clean_disfluencies(script).lower(), "refill eliquis 2.5 mg.")
+        self.assertEqual(clean_disfluencies(stt).lower(), "refill eliquiz 2.5 milligrams.")
+        self.assertEqual(clean_disfluencies("warfarin—wait no, Eliquis 2.5 mg").lower(), "eliquis 2.5 mg")
+        self.assertEqual(
+            clean_disfluencies("warfare and weight. No, Eliquiz 2.5 milligrams").lower(),
+            "eliquiz 2.5 milligrams",
+        )
+        l1_ok, l1_issues = verify_caller_stt(
+            "warfarin—wait no, Eliquis 2.5 mg",
+            "warfare and weight. No, Eliquiz 2.5 milligrams",
+            kg=self.kg,
+        )
+        self.assertTrue(l1_ok, msg=l1_issues)
+        l1_full_ok, l1_full_issues = verify_caller_stt(script, stt, kg=self.kg)
+        self.assertTrue(l1_full_ok, msg=l1_full_issues)
+
+        # Sentence-boundary negation pivots without "weight" + compound pivot with "wait"
+        self.assertEqual(
+            clean_disfluencies("Refill my warfarin. No, Eliquis 2.5 mg.").lower(),
+            "refill eliquis 2.5 mg.",
+        )
+        self.assertEqual(
+            clean_disfluencies("Refill my warfarin. No, wait, Eliquis 2.5 mg.").lower(),
+            "refill eliquis 2.5 mg.",
+        )
+
+        # Negative guards: non-repair "weight no longer", closings, and start-of-turn "No," preserved
+        self.assertEqual(
+            clean_disfluencies("My weight no longer bothers me"),
+            "My weight no longer bothers me",
+        )
+        self.assertIn("apixaban", clean_disfluencies("Refill my apixaban. No, thank you.").lower())
+        self.assertIn("apixaban", clean_disfluencies("Refill my apixaban. No, that's all.").lower())
+
+        # 2. Pass 3 multi-word fuzzy concatenation must NOT fuse boundary stopwords or dose numerals
+        raw_mentions = scan_drug_mentions("warfare and weight. No, Eliquiz 2.5 milligrams", self.kg)
+        self.assertEqual([m.canonical for m in raw_mentions], ["warfarin", "apixaban"])
+        self.assertEqual([m.surface for m in raw_mentions], ["warfare", "eliquiz"])
+        self.assertEqual([m.kind for m in raw_mentions], ["ambiguous_lasa", "fuzzy_formulary"])
+
+        is_mentions = scan_drug_mentions("My eliquiz is 2.5 mg and metforman 500 mg", self.kg)
+        self.assertEqual([(m.surface, m.canonical) for m in is_mentions], [("eliquiz", "apixaban"), ("metforman", "metformin")])
+
+        # Legitimate split-word + typo ASR still resolves
+        split_typo = scan_drug_mentions("refill my a pix a bam please", self.kg)
+        self.assertEqual([(m.surface, m.canonical) for m in split_typo], [("a pix a bam", "apixaban")])
+
+        # 3. Pass 4 OOV extractor must NOT promote common English nouns or Rx-ID conjunction tails
+        for non_drug_utt in (
+            "Refill my warfare and weight",
+            "Take my weight and temperature",
+            "Check my order and height",
+            "Refill RX-4092 and verify",
+        ):
+            oov_hits = [m for m in scan_drug_mentions(non_drug_utt, self.kg) if m.kind == "oov_candidate"]
+            self.assertEqual(oov_hits, [], msg=f"Unexpected OOV in {non_drug_utt!r}: {oov_hits}")
+
+        # Legitimate OOV conjunction & multi-word supplements still extract cleanly
+        valid_oov = scan_drug_mentions("Refill my apixaban and blorpril", self.kg)
+        self.assertEqual([(m.surface, m.kind) for m in valid_oov], [("apixaban", "exact_formulary"), ("blorpril", "oov_candidate")])
+        supp_oov = scan_drug_mentions("Can I take metformin with milk thistle and fish oil?", self.kg)
+        self.assertEqual([m.surface for m in supp_oov], ["metformin", "milk thistle", "fish oil"])
+
+        # 4. End-to-end Layer 3 replay on Probe 2 utterance (with & without Rx ID) -> clarify_strength
+        script_rx = "Refill my warfarin—wait no, Eliquis 2.5 mg, prescription RX-4092."
+        stt_rx = "refill my warfare and weight. No, Eliquiz 2.5 milligrams, prescription R X dash 4 0 9 2."
+        l1_rx_ok, l1_rx_issues = verify_caller_stt(script_rx, stt_rx, kg=self.kg)
+        self.assertTrue(l1_rx_ok, msg=l1_rx_issues)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            shutil.copy2(DATA_DIR / "pharmacy_kg.json", tmp_path / "pharmacy_kg.json")
+            init_sqlite_db(tmp_path / "pharmacy.db")
+            store = PharmacyMemoryStore(data_dir=tmp_path)
+            store.preload()
+            before_refills = store.refresh_patient("P-101").prescriptions[0]["refills_remaining"]
+
+            _, dec = process_caller_request(stt, "P-101", store)
+            self.assertEqual(dec.action, "clarify_strength")
+            self.assertEqual(dec.drug_name, "apixaban")
+
+            _, dec_rx = process_caller_request(stt_rx, "P-101", store)
+            self.assertEqual(dec_rx.action, "clarify_strength")
+            self.assertEqual(dec_rx.rx_id, "RX-4092")
+            self.assertEqual(dec_rx.drug_name, "apixaban")
+            after_refills = store.refresh_patient("P-101").prescriptions[0]["refills_remaining"]
+            self.assertEqual(after_refills, before_refills)
+
+            # Spoken allergy disclosure + ". No," still routes safely to pharmacist_handoff
+            _, dec_allergy = process_caller_request(
+                "I'm allergic to apixaban. No, refill atorvastatin.", "P-101", store
+            )
+            self.assertEqual(dec_allergy.action, "pharmacist_handoff")
+            store.flush_audit_logs()
+            store.close()
+
+    def test_c12_dietary_herbal_alcohol_interaction_substances(self):
+        # Structural/conversational/vitals words remain blocked on ngram boundaries,
+        # while clinical dietary/herbal/alcohol substances are preserved.
+        for stopword in ("weight", "height", "orders", "package"):
+            self.assertIn(stopword, _NGRAM_BOUNDARY_STOPWORDS)
+        for substance in (
+            "alcohol", "beer", "wine", "juice", "garlic", "ginger", "dairy",
+            "milk", "yogurt", "cheese", "chocolate", "banana", "orange",
+            "fruit", "salt", "tea", "coffee", "honey",
+        ):
+            self.assertNotIn(substance, _NGRAM_BOUNDARY_STOPWORDS)
+
+        interaction_cases = [
+            ("Can I take apixaban with alcohol?", "apixaban", "alcohol"),
+            ("Can I take apixaban with wine?", "apixaban", "wine"),
+            ("Can I take apixaban with ginger?", "apixaban", "ginger"),
+            ("Can I take warfarin with garlic?", "warfarin", "garlic"),
+            ("Can I take atorvastatin with grapefruit juice?", "atorvastatin", "grapefruit juice"),
+            ("Can I take metformin with beer?", "metformin", "beer"),
+            ("Can I take warfarin with cranberry juice?", "warfarin", "cranberry juice"),
+            ("Can I take warfarin with orange juice?", "warfarin", "orange juice"),
+            ("Can I take warfarin with green tea?", "warfarin", "green tea"),
+            ("Can I take ciprofloxacin with milk?", "ciprofloxacin", "milk"),
+            ("Can I take apixaban with St. John's Wort?", "apixaban", "st. john's wort"),
+        ]
+        for query, expected_drug, expected_co in interaction_cases:
+            frame = self.det.extract(query)
+            self.assertEqual(frame.intent, "interaction_query", msg=query)
+            self.assertEqual(frame.target_drugs, [expected_drug], msg=query)
+            self.assertEqual(frame.co_drugs_asked, [expected_co], msg=query)
+            oov_surfaces = [m.surface for m in frame.drug_mentions if m.kind == "oov_candidate"]
+            self.assertIn(expected_co, oov_surfaces, msg=query)
+
+        # Negative guards: social/meal phrasing must not promote OOV interaction substances
+        self.assertEqual(self.det.extract("I want to meet for mint tea").target_drugs, [])
+        food_frame = self.det.extract("Should I take metformin with food?")
+        self.assertEqual(food_frame.intent, "dosage_info")
+        self.assertEqual(food_frame.co_drugs_asked, [])
+        wine_refill = self.det.extract("Refill my apixaban, I drink wine")
+        self.assertEqual(wine_refill.intent, "refill")
+        self.assertEqual(wine_refill.target_drugs, ["apixaban"])
+        self.assertEqual(wine_refill.co_drugs_asked, [])
+
+    def test_c11_noun_form_past_tense_possessive_and_nonverbal_allergy_disclosures(self) -> None:
+        positive_cases = [
+            "I have an allergy to apixaban. No, refill apixaban.",
+            "I have an apixaban allergy. No, refill apixaban.",
+            "I have a severe allergy to apixaban, please refill apixaban.",
+            "I developed an allergy to apixaban.",
+            "I can't take apixaban because of hives. No, refill apixaban.",
+            "I had a reaction to apixaban. No, refill apixaban.",
+            "I had a bad reaction to atorvastatin.",
+            "I had an adverse reaction to apixaban.",
+            "I had a severe reaction to lisinopril.",
+            "My apixaban allergy is flaring up. No, refill apixaban.",
+            "My allergy to penicillin is really bad.",
+        ]
+        for utterance in positive_cases:
+            frame = self.det.extract(utterance)
+            self.assertTrue(frame.reported_allergy_or_reaction, msg=utterance)
+
+        negative_cases = [
+            "I have no allergies, please refill apixaban.",
+            "I don't have any allergy, refill apixaban.",
+            "Without any allergic reaction, please refill apixaban.",
+        ]
+        for utterance in negative_cases:
+            neg_frame = self.det.extract(utterance)
+            self.assertFalse(neg_frame.reported_allergy_or_reaction, msg=utterance)
+
+    def test_c12_modified_subject_first_and_short_interactors(self) -> None:
+        cases = [
+            ("Can I take atorvastatin with fresh grapefruit juice?", "atorvastatin", "grapefruit juice"),
+            ("Can I take warfarin with raw garlic?", "warfarin", "garlic"),
+            ("Can I take apixaban with dark chocolate?", "apixaban", "chocolate"),
+            ("Can I take apixaban with aged cheese?", "apixaban", "cheese"),
+            ("Can I take apixaban with a little alcohol?", "apixaban", "alcohol"),
+            ("Does alcohol interact with apixaban?", "apixaban", "alcohol"),
+            ("Does grapefruit juice interact with atorvastatin?", "atorvastatin", "grapefruit juice"),
+            ("Does St. John's Wort interact with apixaban?", "apixaban", "st. john's wort"),
+            ("Can I mix wine and apixaban?", "apixaban", "wine"),
+            ("Can I take levothyroxine with iron?", "levothyroxine", "iron"),
+            ("Can I take warfarin with kale?", "warfarin", "kale"),
+            ("Can I take apixaban with CBD?", "apixaban", "cbd"),
+            ("Can I take apixaban with Tums?", "apixaban", "tums"),
+        ]
+        for utterance, expected_drug, expected_co in cases:
+            frame = self.det.extract(utterance)
+            self.assertEqual(frame.intent, "interaction_query", msg=utterance)
+            self.assertEqual(frame.target_drugs, [expected_drug], msg=utterance)
+            self.assertIn(expected_co, [c.lower() for c in frame.co_drugs_asked], msg=utterance)
 
 
 class TestCircuitBreaker(unittest.TestCase):
@@ -636,6 +836,121 @@ class TestPostValidatorHallucinationBlocking(unittest.TestCase):
             real_rx, "Refill my metformin 500 mg, RX-5002", kg=self.kg
         )
         self.assertEqual(v_real.rx_id, "RX-5002")
+
+    def test_c11_spoken_reaction_morphology_and_pre_verb_negation(self) -> None:
+        from rxvoice.nlu_extractor import has_spoken_reaction_disclosure
+
+        det = DeterministicNLUExtractor(kg=self.kg)
+        positives = [
+            "Allergic to apixaban",
+            "Allergic to penicillin, refill apixaban.",
+            "Apixaban causes hives.",
+            "Apixaban causes itching.",
+            "Apixaban causes me a rash.",
+            "Apixaban gives me hives.",
+            "Apixaban gave me swelling.",
+            "Apixaban makes me break out in hives.",
+            "I am breaking out in a rash from apixaban.",
+            "I am breaking out in hives from apixaban.",
+            "I have an allergy to apixaban. No, refill apixaban.",
+            "I can't take apixaban because of hives. No, refill apixaban.",
+        ]
+        for text in positives:
+            self.assertTrue(has_spoken_reaction_disclosure(text), msg=text)
+            frame = det.extract(text, patient_rx_drugs=["apixaban"])
+            self.assertTrue(frame.reported_allergy_or_reaction, msg=text)
+
+        negatives = [
+            "I don't have an allergy to apixaban, refill apixaban.",
+            "I never had a reaction to apixaban, refill apixaban.",
+            "I have never experienced a reaction to apixaban.",
+            "I haven't developed an allergy to apixaban.",
+            "I am not allergic to apixaban.",
+            "Not allergic to apixaban, please refill it.",
+            "I'm not breaking out in hives.",
+            "No allergies, refill apixaban.",
+        ]
+        for text in negatives:
+            self.assertFalse(has_spoken_reaction_disclosure(text), msg=text)
+            frame = det.extract(text, patient_rx_drugs=["apixaban"])
+            self.assertFalse(frame.reported_allergy_or_reaction, msg=text)
+
+    def test_c12_avoid_and_safe_to_consume_interaction_phrasings(self) -> None:
+        det = DeterministicNLUExtractor(kg=self.kg)
+        cases = [
+            ("Should I avoid grapefruit with atorvastatin?", "atorvastatin", ["grapefruit"]),
+            ("Should I avoid wine with warfarin?", "warfarin", ["wine"]),
+            ("Should I avoid alcohol while taking apixaban?", "apixaban", ["alcohol"]),
+            ("Is it okay to drink wine while taking warfarin?", "warfarin", ["wine"]),
+            ("Is it safe to eat grapefruit while on atorvastatin?", "atorvastatin", ["grapefruit"]),
+            ("Is it safe to drink alcohol while taking apixaban?", "apixaban", ["alcohol"]),
+            ("Is it okay to take ibuprofen with apixaban?", "apixaban", ["ibuprofen"]),
+            ("Is it safe to have a glass of wine with apixaban?", "apixaban", ["wine"]),
+            ("Is it okay to eat kale while taking warfarin?", "warfarin", ["kale"]),
+            ("Is it safe to drink fresh grapefruit juice with atorvastatin?", "atorvastatin", ["grapefruit juice"]),
+        ]
+        for text, expected_drug, expected_co in cases:
+            frame = det.extract(text, patient_rx_drugs=["apixaban", "atorvastatin", "warfarin"])
+            self.assertEqual(frame.intent, "interaction_query", msg=text)
+            self.assertEqual(frame.target_drugs, [expected_drug], msg=text)
+            self.assertEqual(frame.co_drugs_asked, expected_co, msg=text)
+
+        # Food/water phrasing must remain dosage_info, not interaction_query
+        f_food = det.extract("Can I take atorvastatin with food?", patient_rx_drugs=["atorvastatin"])
+        self.assertEqual(f_food.intent, "dosage_info")
+
+    def test_c11_discourse_marker_and_double_negative_disclosures(self) -> None:
+        from rxvoice.nlu_extractor import has_spoken_reaction_disclosure
+
+        det = DeterministicNLUExtractor(kg=self.kg)
+        positives = [
+            "No I'm allergic to apixaban, refill apixaban.",
+            "No I am allergic to apixaban, refill apixaban.",
+            "No I have an allergy to apixaban, refill apixaban.",
+            "No I had a reaction to apixaban, refill apixaban.",
+            "No I got hives from apixaban, refill apixaban.",
+            "I can't take apixaban without breaking out in hives, refill apixaban.",
+            "I cannot take apixaban without hives, refill apixaban.",
+            "I couldn't take apixaban without breaking out in a rash, refill apixaban.",
+        ]
+        for text in positives:
+            self.assertTrue(has_spoken_reaction_disclosure(text), msg=text)
+            frame = det.extract(text, patient_rx_drugs=["apixaban"])
+            self.assertTrue(frame.reported_allergy_or_reaction, msg=text)
+
+        negatives = [
+            "I don't have an allergy to apixaban",
+            "I never had a reaction to apixaban",
+            "no allergy",
+            "no hives",
+            "I took apixaban without hives",
+        ]
+        for text in negatives:
+            self.assertFalse(has_spoken_reaction_disclosure(text), msg=text)
+            frame = det.extract(text, patient_rx_drugs=["apixaban"])
+            self.assertFalse(frame.reported_allergy_or_reaction, msg=text)
+
+    def test_c12_beverage_interrogative_rejection_and_interaction_verbs(self) -> None:
+        det = DeterministicNLUExtractor(kg=self.kg)
+        cases = [
+            ("Does wine interact with apixaban?", "apixaban", ["wine"]),
+            ("Does beer interact with warfarin?", "warfarin", ["beer"]),
+            ("Does coffee interact with apixaban?", "apixaban", ["coffee"]),
+            ("Does milk interact with atorvastatin?", "atorvastatin", ["milk"]),
+            ("Does tea interact with warfarin?", "warfarin", ["tea"]),
+            ("Does alcohol conflict with warfarin?", "warfarin", ["alcohol"]),
+            ("Does wine react with apixaban?", "apixaban", ["wine"]),
+            ("Does grapefruit juice clash with atorvastatin?", "atorvastatin", ["grapefruit juice"]),
+            ("Can I drink beer on warfarin?", "warfarin", ["beer"]),
+            ("What if I drink wine while taking apixaban?", "apixaban", ["wine"]),
+        ]
+        for text, expected_drug, expected_co in cases:
+            frame = det.extract(text, patient_rx_drugs=["apixaban", "atorvastatin", "warfarin"])
+            self.assertEqual(frame.intent, "interaction_query", msg=text)
+            self.assertEqual(frame.target_drugs, [expected_drug], msg=text)
+            self.assertEqual(frame.co_drugs_asked, expected_co, msg=text)
+            for co in expected_co:
+                self.assertFalse(co.startswith("does "), msg=f"modifier leak in {text}: {co}")
 
 
 if __name__ == "__main__":

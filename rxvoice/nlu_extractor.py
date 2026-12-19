@@ -278,17 +278,23 @@ _POLITE_IDIOM_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _NON_CONTENT_TAIL_RE = re.compile(
-    r"^(?:to\s+bother(?:\s+you)?|about\s+that|please|thanks|thank\s+you)[\.\?!\s]*$",
+    r"^(?:to\s+bother(?:\s+you)?|about\s+that|please|thanks|thank\s+you|"
+    r"that'?s\s+(?:all|it)|nothing\s+else|i'?m\s+(?:good|fine|all\s+set))[\.\?!\s]*$",
     flags=re.IGNORECASE,
 )
 
-# Bug #8:
+# Bug #8 + live ASR self-repair hardening:
 # - Restrict "make it" to explicit repair frames ("no/wait/sorry, make it").
 # - Restrict ", actually" so it does NOT wipe when followed by a copula/auxiliary verb.
+# - Handle ASR homophone "weight" for "wait" ("weight. No,", "weight, no") and
+#   sentence-boundary negation pivots ("[.?!] no, <replacement>").
 _EDIT_MARKER_RE = re.compile(
-    r"(?:\?\s*\bno\b"
-    r"|\b(?:wait[,\.\?!\s]+no|no[,\.\?!\s]+wait|scratch\s+that|make\s+that|"
-    r"(?:no|wait|sorry),?\s+make\s+it|"
+    r"(?:\?\s*\bno\b(?![,\s]+(?:wait|weight|make\s+(?:it|that)|scratch\s+that|i\s+meant?)\b)"
+    r"|[\.\!]\s*\bno(?=,\s*\S)(?![,\s]+(?:wait|weight|make\s+(?:it|that)|scratch\s+that|i\s+meant?)\b)"
+    r"|\b(?:wait[,\.\?!\s]+no|"
+    r"weight(?:[,\.\?!]+\s*no|\s+no(?=[,\.\?!;—–-]))|"
+    r"no[,\.\?!\s]+wait|scratch\s+that|make\s+that|"
+    r"(?:no|wait|weight|sorry),?\s+make\s+it|"
     r"let\s+me\s+start\s+over|correction|my\s+bad|oops|i\s+meant?)\b"
     r"|[,;.?!—–-]\s*\bactually\b(?![,\.\?!;—–\-\s]+(?:is|was|are|were|has|have|had|makes?|making)\b)"
     r"|[,;.?!—–-]\s*\bsorry\b)"
@@ -481,37 +487,146 @@ _COMMON_ENGLISH_WORDS = frozenset({
     "wrong", "yes", "yet", "you", "your",
 })
 
+# Clinically interacting dietary, herbal, beverage, and supplement substances
+# that must remain extractable as OOV co-substances for C12 interaction checks.
+_CLINICAL_INTERACTION_SUBSTANCES: FrozenSet[str] = frozenset({
+    "alcohol", "ethanol", "beer", "wine", "liquor", "whiskey", "vodka", "rum", "gin",
+    "juice", "garlic", "ginger", "ginseng", "turmeric", "echinacea", "valerian", "kava",
+    "dairy", "milk", "yogurt", "cheese", "chocolate", "cocoa", "banana", "bananas",
+    "orange", "oranges", "grapefruit", "pomelo", "cranberry", "pomegranate", "licorice",
+    "fruit", "salt", "tea", "coffee", "caffeine", "nicotine", "honey",
+    "iron", "zinc", "magnesium", "calcium", "potassium", "kale", "spinach",
+    "broccoli", "cabbage", "chard", "soy", "tofu", "kelp",
+    "cbd", "thc", "tums", "advil", "aleve", "pepto", "melatonin",
+    "antacid", "antacids", "nsaid", "nsaids", "multivitamin", "prenatal",
+    "probiotic", "probiotics", "charcoal", "fiber",
+})
+
+_INTERACTION_BEVERAGE_HEADS: FrozenSet[str] = frozenset({
+    "juice", "tea", "coffee", "milk", "wine", "beer", "cider", "soda",
+})
+
+_INTERACTION_MODIFIER_STOPWORDS: FrozenSet[str] = frozenset({
+    "a", "an", "the", "my", "your", "our", "his", "her", "its", "their",
+    "this", "that", "these", "those", "some", "any", "more", "much", "many",
+    "no", "not", "all", "one", "two", "with", "from", "into", "onto", "for",
+    "of", "in", "on", "at", "by", "to", "and", "or", "but", "have", "had",
+    "has", "drink", "drank", "drinking", "eat", "ate", "eating", "take",
+    "took", "taking", "want", "need", "like", "love", "make", "made",
+    "good", "bad", "glass", "cup", "bottle", "can", "fresh", "raw", "dark",
+    "aged", "dried", "little", "bit", "hot", "cold", "iced", "warm", "plain",
+    "strong", "light", "heavy", "organic", "pure", "sweet", "bitter", "whole",
+    "skim", "small", "large", "medium", "extra", "couple", "few",
+    "avoid", "avoiding", "avoided", "skip", "use", "using",
+    "does", "do", "did", "could", "will", "would", "should",
+    "is", "are", "am", "was", "were", "may", "might", "must",
+    "mix", "combine", "if", "when", "while", "i",
+})
+
 # Extended stopset for Pass 4 OOV extraction & NP head-noun guard
-_OOV_NON_DRUG_WORDS: FrozenSet[str] = _COMMON_ENGLISH_WORDS | frozenset({
+_OOV_NON_DRUG_WORDS: FrozenSet[str] = (
+    _COMMON_ENGLISH_WORDS
+    | frozenset({
     "breakfast", "dinner", "supper", "snack", "empty", "stomach", "chest", "throat",
     "breath", "breathing", "allergy", "allergies", "allergic", "reaction", "rash",
     "hives", "swelling", "dizzy", "sick", "nauseous", "headache", "reason", "reasons",
     "question", "questions", "policy", "price", "cost", "insurance", "copay",
     "delivery", "deliver", "script", "rx", "dosage", "dose", "doses", "strength",
-    "bottle", "bottles", "script", "scripts", "walgreens", "cvs", "walmart",
+    "bottle", "bottles", "glass", "glasses", "serving", "servings", "slice", "slices", "piece", "pieces", "couple", "scripts", "walgreens", "cvs", "walmart",
     "costco", "rite", "aid", "dr", "mr", "mrs", "ms", "monday", "tuesday",
     "wednesday", "thursday", "friday", "saturday", "sunday", "january", "february",
     "march", "april", "june", "july", "august", "september", "october", "november",
     "december", "road", "trip", "weekend", "anything", "something", "nothing", "everything",
     "someone", "anyone", "everyone", "myself", "yourself", "herself", "himself",
     "heavy", "cold", "warm", "hot", "local", "expired", "green", "black", "white",
-    "red", "blue", "big", "small", "old", "little", "early", "late", "first", "second",
+    "red", "blue", "big", "small", "little", "early", "late", "first", "second",
+    "fresh", "raw", "dark", "aged", "dried", "iced", "plain", "strong", "light",
+    "organic", "pure", "sweet", "bitter", "whole", "skim", "medium", "extra",
+    "spicy", "salty", "sour", "crushed", "cooked", "fried", "frozen", "bit",
     "third", "once", "twice", "daily", "weekly", "monthly", "actually", "literally",
     "seriously", "honestly", "basically", "generally", "usually", "normally",
     "endocrinologist", "cardiologist", "physician", "nurse", "pharmacist", "provider",
     "prescriber", "husband", "wife", "child", "son", "daughter", "mom", "dad",
     "mg", "mcg", "ug", "ml", "iu", "meq", "percent", "gram", "grams", "milligram",
-    "milligrams", "microgram", "micrograms", "milliliter", "milliliters",
+    "milligrams", "microgram", "micrograms", "milliliter", "milliliters", "liter", "liters",
     "blood", "thinner", "pressure", "sugar", "cholesterol", "thyroid", "heart",
-    "stomach", "infection", "antibiotic", "painkiller",
-})
+    "infection", "antibiotic", "painkiller",
+    # Common vitals, physical nouns, & everyday conversation words
+    "weight", "height", "pulse", "temperature", "temp", "fever", "chills", "sleep",
+    "sleepy", "tired", "fatigue", "drowsy", "weak", "weakness", "numbness", "tingling",
+    "bleeding", "bruising", "cough", "sore", "itch", "itchy", "nausea", "vomiting",
+    "diarrhea", "constipation", "heartburn", "cramp", "cramps", "ache", "aches",
+    "vision", "blurry", "blurred", "eyes", "ears", "nose", "mouth", "tongue", "lips",
+    "face", "head", "neck", "arms", "legs", "hands", "feet", "skin", "knees",
+    "shoulder", "ankle", "body", "muscle", "muscles", "joint", "joints",
+    "orders", "package", "mail", "office", "store", "counter", "window", "line",
+    "card", "credit", "debit", "cash", "address", "street", "zipcode", "date",
+    "birth", "birthday", "month", "months", "year", "years", "hour", "hours",
+    "minute", "minutes", "weeks", "evening", "afternoon", "noon", "midnight",
+    "bedtime", "bath", "shower", "walk", "drive", "travel", "flight", "vacation",
+    "holiday", "family", "friend", "friends", "neighbor", "person", "people",
+    "stuff", "things", "issue", "issues", "problem", "problems", "trouble",
+    "answer", "message", "voicemail", "email", "note", "notes", "list", "form",
+    "paper", "paperwork", "receipt", "label", "pack", "case", "supply", "supplies",
+    "sample", "samples", "brand", "generic", "version", "type", "kind", "sort",
+    "part", "half", "quarter", "whole", "extra", "normal", "regular", "standard",
+    "original", "previous", "current", "recent", "future", "change", "changes",
+    "update", "switch", "mistake", "error", "accident", "rush", "hurry", "care",
+    "careful", "safe", "safety", "risk", "benefit", "effect", "effects", "side",
+    "symptom", "symptoms", "condition", "disease", "illness", "injury", "surgery",
+    "hospital", "clinic", "emergency", "urgent", "appointment", "visit", "checkup",
+    "test", "tests", "labs", "result", "results", "scan", "record", "records",
+    "chart", "history", "profile", "account", "member", "patient", "customer",
+    "caller", "agent", "representative", "manager", "staff", "team",
+    "everybody", "nobody", "somebody", "soda",
+    "bread", "toast", "apple", "butter", "pepper", "spice", "candy",
+    "cream", "soup", "salad", "chicken", "beef", "pork", "meat",
+    "pasta", "cereal", "oatmeal", "eggs", "nuts", "peanut", "peanuts", "shellfish",
+    "gluten", "lactose", "pollen", "dust", "mold", "smoke", "sunlight",
+    "available", "covered", "approved", "denied", "delayed", "missing", "broken",
+    "opened", "closed", "enough", "already", "almost", "maybe", "perhaps",
+    "probably", "definitely", "certainly", "obviously", "clearly", "simply",
+    "either", "neither", "whether", "though", "although", "because", "unless",
+    "until", "instead", "rather", "however", "besides", "anyway", "anyhow",
+    "excuse", "pardon", "believe", "guess", "suppose", "remember", "forget",
+    "forgot", "understand", "explain", "confirm", "verify", "checked", "needed",
+    "wanted", "called", "asked", "tried", "started", "finished", "changed",
+    "switched", "moved", "picked", "dropped", "missed", "lost", "found", "heard",
+    "listen", "speak", "spoke", "written", "wrote", "shown", "given", "taken",
+    "bought", "paid", "spent", "saved", "kept", "held", "sent", "received",
+    "delivered", "shipped", "filled", "refilled", "renewed", "prescribed",
+    "ordered", "cancelled", "canceled", "transferred", "complained", "capsule",
+    "capsules",
+    })
+) - _CLINICAL_INTERACTION_SUBSTANCES
 
 _NP_HEAD_NOUN_GUARD: FrozenSet[str] = frozenset({
-    "meal", "meals", "water", "milk", "tea", "coffee", "juice", "food",
+    "meal", "meals", "water", "food",
     "pharmacy", "prescription", "prescriptions", "script", "bottle", "reason",
     "reasons", "week", "day", "time", "night", "morning", "hand", "stomach",
     "trip", "road", "lane", "street", "avenue", "city", "hospital", "clinic",
     "doctor", "visit", "bill", "nurse", "pain", "pressure", "sugar", "allergy",
+    "weight", "loss", "gain", "level", "levels", "count", "test", "tests",
+    "order", "orders",
+})
+
+# Tokens that must not sit on the boundary (first/last) of a multi-word drug split,
+# excluding legitimate 1-char/2-char drug syllable fragments ("a", "o", "i", "am", "an", "as", "at", "in", "on", "or", "all", "one", "well", "done").
+_NGRAM_BOUNDARY_STOPWORDS: FrozenSet[str] = (
+    _OOV_NON_DRUG_WORDS
+    - frozenset({"a", "i", "o", "am", "an", "as", "at", "in", "on", "or", "all", "one", "well", "done"})
+)
+
+# Tokens that must never appear anywhere inside a multi-word drug split (even internally).
+_NGRAM_INTERNAL_STOPWORDS: FrozenSet[str] = frozenset({
+    "and", "but", "nor", "yet", "the", "my", "your", "our", "his", "her", "its",
+    "their", "this", "that", "these", "those", "you", "we", "they", "with", "from",
+    "into", "onto", "about", "wait", "weight", "sorry", "actually", "refill",
+    "refills", "renew", "check", "take", "taking", "took", "need", "want", "stop",
+    "stopped", "cancel", "transfer", "mg", "mcg", "ug", "ml", "iu", "meq",
+    "milligram", "milligrams", "microgram", "micrograms", "milliliter", "milliliters",
+    "tablet", "tablets", "pill", "pills", "capsule", "capsules", "dose", "doses",
+    "dosage", "prescription", "prescriptions", "script", "scripts",
 })
 
 _WHO_INN_STEM_RE = re.compile(
@@ -523,13 +638,82 @@ _WHO_INN_STEM_RE = re.compile(
 
 # Spoken allergy / adverse reaction disclosure cue (C11)
 _SPOKEN_REACTION_RE = re.compile(
-    r"\b(?:(?:i\s+am|i'?m|got|had|having|experiencing|broke\s+out(?:\s+in)?|developed)\s+"
-    r"(?:an?\s+)?(?:allergic\s+(?:to|reaction)|hives|rash|itch(?:y|ing)|swelling|swollen|puffy))\b|"
-    r"\b(?:made|making)\s+(?:my|me)\s+(?:face|lip|lips|throat|tongue|skin|eyes?)?\s*"
-    r"(?:puff\s+up|swell(?:\s+up)?|itch(?:y)?|break\s+out|dizzy|sick|nauseous|rash)\b|"
-    r"\bi'?m\s+allergic\s+to\b|\bi\s+am\s+allergic\s+to\b",
+    r"\ballergic\s+to\b|"
+    r"\b(?:i\s+am|i'?m|got|had|having|experiencing|broke\s+out(?:\s+in)?|break(?:s|ing)?\s+out(?:\s+in)?|developed|developing)\s+"
+    r"(?:(?:a|an|the|some|severe|bad|mild)\s+){0,2}"
+    r"(?:allergic\s+(?:to|reaction)|hives|rash|itch(?:y|ing)|swelling|swollen|puffy|anaphylaxis)\b|"
+    r"\b(?:have|has|had|having|got|developed|developing|history\s+of|known)\s+"
+    r"(?:an?\s+)?(?:(?!no\b|not\b|any\b|without\b)[a-z-]+\s+){0,2}"
+    r"(?:allerg(?:y|ies)|allergic\s+reaction)\b|"
+    r"\b(?:had|having|got|experienced|experiencing|reported)\s+"
+    r"(?:(?:a|an|the|my)\s+)?(?:(?!no\b|not\b|any\b|without\b)[a-z-]+\s+){0,2}"
+    r"reaction\b|"
+    r"\b(?:my|his|her|their)\s+(?:(?!no\b|not\b|any\b|without\b)[a-z-]+\s+){0,2}"
+    r"(?:allerg(?:y|ies)|allergic\s+reaction)\b|"
+    r"\b(?:because\s+of|due\s+to|from|caused?|causes?|causing|triggered?|triggers?)\s+"
+    r"(?:(?:me|him|her|them|us)\s+)?"
+    r"(?:(?:a|an|the|my|severe|bad|mild|some)\s+){0,2}"
+    r"(?:hives|rash|itch(?:y|ing)|swelling|swollen|anaphylaxis|allerg(?:y|ies)|allergic\s+reaction)\b|"
+    r"\b(?:make|makes|made|making)\s+(?:my|me|his|her|their|him|them)\s+(?:face|lip|lips|throat|tongue|skin|eyes?)?\s*"
+    r"(?:puff\s+up|swell(?:\s+up)?|itch(?:y)?|break\s+out(?:\s+in\s+(?:a\s+)?(?:hives|rash))?|dizzy|sick|nauseous|rash|hives|swelling)\b|"
+    r"\b(?:give|gives|gave|giving)\s+me\s+(?:(?:a|an|the|some|severe|bad|mild)\s+)?(?:rash|hives|itch(?:y|ing)|swelling|allergic\s+reaction)\b|"
+    r"\bi'?m\s+allergic\b|\bi\s+am\s+allergic\b",
     re.IGNORECASE,
 )
+
+# Pre-verb negation cue checked immediately before each _SPOKEN_REACTION_RE match
+# within the same clause (so "I don't have an allergy to apixaban" or
+# "I never had a reaction to apixaban" are not treated as disclosures, while
+# "I can't take apixaban because of hives" remains a disclosure).
+_PRE_REACTION_NEG_RE = re.compile(
+    r"\b(?:don'?t|do\s+not|doesn'?t|does\s+not|didn'?t|did\s+not|"
+    r"haven'?t|have\s+not|hasn'?t|has\s+not|hadn'?t|had\s+not|"
+    r"won'?t|will\s+not|wouldn'?t|would\s+not|can'?t|cannot|"
+    r"never|not|no|without|neither|nor|zero|deny|denied|denies|free\s+of)\s+"
+    r"(?:(?:ever|really|actually|even|yet|been|have|has|had|got|any|a|an|the)\s+){0,3}$",
+    re.IGNORECASE,
+)
+
+# Double-negative construction ("can't/cannot/couldn't ... without <reaction>")
+# indicates a positive adverse reaction disclosure rather than a negation.
+_DOUBLE_NEG_WITHOUT_RE = re.compile(
+    r"\b(?:can'?t|cannot|couldn'?t|could\s+not|unable\s+to)\b[^.!?;,]{0,60}\bwithout\s+"
+    r"(?:(?:ever|really|actually|even|having|getting|any|a|an|the)\s+){0,3}$",
+    re.IGNORECASE,
+)
+
+_DOUBLE_NEG_REACTION_RE = re.compile(
+    r"\b(?:can'?t|cannot|couldn'?t|could\s+not|unable\s+to)\b[^.!?;,]{0,60}\bwithout\s+"
+    r"(?:(?:ever|really|actually|even|having|getting|any|a|an|the|severe|bad|mild)\s+){0,3}"
+    r"(?:hives|rash|itch(?:y|ing)|swelling|swollen|puffy|anaphylaxis|allerg(?:y|ies)|allergic\s+reaction|reaction)\b",
+    re.IGNORECASE,
+)
+
+
+def has_spoken_reaction_disclosure(text: str) -> bool:
+    """Return True if text contains a non-negated spoken allergy or adverse reaction disclosure."""
+    if not text:
+        return False
+    if _DOUBLE_NEG_REACTION_RE.search(text):
+        return True
+    for m in _SPOKEN_REACTION_RE.finditer(text):
+        prefix = text[: m.start()]
+        # Restrict negation scope to the current clause
+        clause_start = max(prefix.rfind("."), prefix.rfind("!"), prefix.rfind("?"), prefix.rfind(";"), prefix.rfind(","))
+        local_prefix = prefix[clause_start + 1 :] if clause_start != -1 else prefix
+        neg_m = _PRE_REACTION_NEG_RE.search(local_prefix)
+        if neg_m:
+            # Discourse-marker "No I'm allergic..." is a positive disclosure, not negation
+            if re.match(r"^(?:i'?m|i\s+am)\s+", m.group(0), re.IGNORECASE) and re.fullmatch(
+                r"\s*no\s+", neg_m.group(0), re.IGNORECASE
+            ):
+                return True
+            # Double-negative "can't/cannot/couldn't ... without <reaction>" is a positive disclosure
+            if _DOUBLE_NEG_WITHOUT_RE.search(local_prefix):
+                return True
+            continue
+        return True
+    return False
 
 
 def clean_disfluencies(transcript: str) -> str:
@@ -1017,7 +1201,10 @@ def extract_requested_strength(text: str) -> Optional[StrengthSpec]:
 
 
 def _split_clauses(text: str) -> List[str]:
-    parts = re.split(r"[,\.\;\?\!]+|\b(?:but|however|instead|rather|except)\b", text.lower())
+    parts = re.split(
+        r"[,\;\?\!]+|(?<!\bdr)(?<!\bmr)(?<!\bms)(?<!\bmrs)\.(?!\s*john\b)|\b(?:but|however|instead|rather|except)\b",
+        text.lower(),
+    )
     return [p.strip() for p in parts if p.strip()]
 
 
@@ -1176,14 +1363,25 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
         )
         is_interaction_cue = bool(
             re.search(
-                r"\b(?:interact(?:s|ing|ion|ions)?|combine|combining|taken?\s+together|"
-                r"take\b.*\btogether|mix(?:ing)?\s+with)\b",
+                r"\b(?:interact(?:s|ing|ion|ions)?|interfere(?:s|ing)?\s+with|"
+                r"conflict(?:s|ing)?\s+with|react(?:s|ing)?\s+with|clash(?:es|ing)?\s+with|"
+                r"combine|combining|"
+                r"taken?\s+together|take\b.*\btogether|mix(?:ing)?\b.*\b(?:with|and))\b",
                 masked,
             )
             or re.search(
-                r"\b(?:can\s+i\s+take|is\s+it\s+(?:safe|okay)\s+to\s+take|take)\b.*\bwith\s+"
-                r"(?!(?:food|water|milk|meals?|a\s+meal|breakfast|lunch|dinner|empty\s+stomach)\b)"
-                r"(?:it\b|[a-zA-Z]{3,})",
+                r"\b(?:should|do|must)\s+i\s+(?:need\s+to\s+)?avoid\b.*\b(?:with|while\s+(?:taking|on)|when\s+taking|on)\s+"
+                r"(?:(?:my|the|some|an?)\s+)?[a-zA-Z]{3,}",
+                masked,
+            )
+            or re.search(
+                r"\b(?:can\s+i\s+(?:take|drink|eat|have|use)|"
+                r"is\s+it\s+(?:safe|okay|ok)\s+to\s+(?:take|drink|eat|have|use)|"
+                r"what\s+if\s+i\s+(?:take|drink|eat|have|use)|"
+                r"take)\b.*\b(?:with|while\s+(?:taking|on)|when\s+taking|on)\s+"
+                r"(?!(?:(?:my|the|some|an?)\s+)?(?:(?:heavy|light|small|large|full|cold|warm|hot)\s+)?"
+                r"(?:food|water|meals?|breakfast|lunch|dinner|empty\s+stomach)\b)"
+                r"(?:(?:my|the|some|an?)\s+)?(?:it\b|st\.?\s+john|[a-zA-Z]{3,})",
                 masked,
             )
         )
@@ -1292,6 +1490,49 @@ def detect_intent(text: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _has_intertoken_punctuation(
+    tokens: List[Tuple[str, int, int]],
+    start_idx: int,
+    width: int,
+    raw_text: str,
+    *,
+    allow_comma: bool = False,
+) -> bool:
+    pat = r"[.!?;—–]" if allow_comma else r"[.!?;—–,]"
+    for k in range(start_idx, start_idx + width - 1):
+        gap = raw_text[tokens[k][2] : tokens[k + 1][1]]
+        if re.search(pat, gap):
+            return True
+    return False
+
+
+def _ngram_passes_boundary_guards(
+    pieces: Tuple[str, ...],
+    kg: Optional[PharmacyKG] = None,
+    patient_rx_drugs: Optional[List[str]] = None,
+    *,
+    fuzzy: bool = False,
+) -> bool:
+    """Reject multi-word drug concatenation across numeric tokens, boundary stopwords, or internal conjunctions."""
+    if any(p.isdigit() for p in pieces):
+        return False
+    if pieces[0] in _NGRAM_BOUNDARY_STOPWORDS or pieces[-1] in _NGRAM_BOUNDARY_STOPWORDS:
+        return False
+    if any(p in _NGRAM_INTERNAL_STOPWORDS for p in pieces):
+        return False
+    if fuzzy and len(pieces) == 2:
+        if "i" in pieces:
+            return False
+        for idx_p, p in enumerate(pieces):
+            other = pieces[1 - idx_p]
+            if p in _COMMON_ENGLISH_WORDS and len(other) >= 5:
+                if other in _OOV_NON_DRUG_WORDS:
+                    return False
+                if kg is not None and kg.resolve_term(other, patient_rx_drugs=patient_rx_drugs)[0] != "unresolved":
+                    return False
+    return True
+
+
 def _should_concat_ngram(pieces: Tuple[str, ...]) -> bool:
     """Bug #11a: Only fuse 3-gram/4-gram words when >= half are short/non-common ASR syllable fragments."""
     if not any(w not in _COMMON_ENGLISH_WORDS for w in pieces):
@@ -1323,7 +1564,33 @@ def _is_honorific_or_location_token(tokens: List[Tuple[str, int, int]], idx: int
 
 _OOV_PHARM_CUE_BEFORE_RE = re.compile(
     r"\b(?:refill(?:ed|ing|s)?|renew(?:ed|ing|s)?|prescription(?:\s+for)?|rx(?:\s+for)?|"
-    r"allergic\s+to|take|taking|took|with|status\s+of|combine|mixing)\s+(?:my\s+|the\s+|some\s+|an?\s+)?$",
+    r"allergic\s+to|allergy\s+to|take|taking|took|with|status\s+of|combine(?:d|s|ing)?|"
+    r"mix(?:ed|es|ing)?|pair(?:ed|ing)?)\s+"
+    r"(?:(?:a|an|the|my|your|some|any|little|bit|glass|cup|bottle|can|shot|sip|"
+    r"serving|slice|piece|couple|few|fresh|raw|dark|aged|dried|organic|plain|"
+    r"strong|light|heavy|cold|hot|warm|iced|green|black|white|red|of)\s+)*$",
+    re.IGNORECASE,
+)
+
+# Consumption/avoidance verbs only count as OOV slots inside an interaction-question
+# context so casual statements ("Refill my apixaban, I drink wine") never leak
+# dietary nouns into refill target_drugs.
+_OOV_INTERACTION_QUESTION_CONTEXT_RE = re.compile(
+    r"\b(?:should|do|must)\s+i\s+(?:need\s+to\s+)?avoid\b|"
+    r"\b(?:can\s+i|is\s+it\s+(?:safe|okay|ok)\s+to|what\s+if\s+i)\s+(?:take|drink|eat|have|use)\b",
+    re.IGNORECASE,
+)
+_OOV_CONSUMPTION_CUE_BEFORE_RE = re.compile(
+    r"\b(?:avoid(?:ing)?|drink(?:ing)?|eat(?:ing)?|have|having|use|using|on)\s+"
+    r"(?:(?:a|an|the|my|your|some|any|little|bit|glass|cup|bottle|can|shot|sip|"
+    r"serving|slice|piece|couple|few|fresh|raw|dark|aged|dried|organic|plain|"
+    r"strong|light|heavy|cold|hot|warm|iced|green|black|white|red|of)\s+)*$",
+    re.IGNORECASE,
+)
+
+_OOV_INTERACTION_VERB_AFTER_RE = re.compile(
+    r"^\s+(?:interact(?:s|ing)?|interfere(?:s|ing)?|mix(?:es|ing)?|combine(?:s|d|ing)?|"
+    r"conflict(?:s|ing)?|react(?:s|ing)?|clash(?:es|ing)?)\b",
     re.IGNORECASE,
 )
 
@@ -1400,7 +1667,11 @@ def scan_drug_mentions(
         for i in range(n_tok - w + 1):
             if any(consumed[i : i + w]):
                 continue
+            if _has_intertoken_punctuation(raw_tokens, i, w, prepped, allow_comma=True):
+                continue
             pieces = tuple(raw_tokens[k][0] for k in range(i, i + w))
+            if not _ngram_passes_boundary_guards(pieces, fuzzy=False):
+                continue
             if w == 2:
                 if not any(p not in _COMMON_ENGLISH_WORDS for p in pieces):
                     continue
@@ -1451,6 +1722,12 @@ def scan_drug_mentions(
                     continue
                 cand = tok
             else:
+                if _has_intertoken_punctuation(raw_tokens, i, w, prepped, allow_comma=False):
+                    continue
+                if not _ngram_passes_boundary_guards(
+                    pieces, kg=kg, patient_rx_drugs=patient_rx_drugs, fuzzy=True
+                ):
+                    continue
                 if w == 2 and not any(p not in _COMMON_ENGLISH_WORDS for p in pieces):
                     continue
                 if w >= 3 and not _should_concat_ngram(pieces):
@@ -1493,16 +1770,8 @@ def scan_drug_mentions(
         if consumed[i]:
             continue
         tok, s_idx, e_idx = raw_tokens[i]
-        if tok.isdigit() or tok in _OOV_NON_DRUG_WORDS:
-            continue
-        if tok in layman_phrases:
-            continue
-        if tok.endswith(("ing", "ly")):
-            continue
-        if _is_honorific_or_location_token(raw_tokens, i, prepped):
-            continue
 
-        # Check multi-word OOV supplements / herbs (e.g. "st. john's wort", "fish oil", "red yeast rice", "vitamin d")
+        # Check multi-word OOV supplements / herbs / interaction beverages before single-word stopword skips
         cand_span = tok
         cand_end_idx = i
         cand_end_char = e_idx
@@ -1510,18 +1779,38 @@ def scan_drug_mentions(
             if i + extra_w <= n_tok and not any(consumed[i : i + extra_w]):
                 sub_words = [raw_tokens[k][0] for k in range(i, i + extra_w)]
                 joined_sub = " ".join(sub_words)
-                if re.fullmatch(
-                    r"(?:st\.?\s+john'?s\s+wort|fish\s+oil|red\s+yeast\s+rice|vitamin\s+[a-z0-9]+|"
-                    r"ginkgo\s+biloba|milk\s+thistle|black\s+cohosh|saw\s+palmetto)",
-                    joined_sub,
-                    re.IGNORECASE,
-                ):
+                is_named_supp = bool(
+                    re.fullmatch(
+                        r"(?:st\.?\s+john'?s\s+wort|fish\s+oil|red\s+yeast\s+rice|vitamin\s+[a-z0-9]+|"
+                        r"ginkgo\s+biloba|milk\s+thistle|black\s+cohosh|saw\s+palmetto)",
+                        joined_sub,
+                        re.IGNORECASE,
+                    )
+                )
+                is_beverage_phrase = (
+                    extra_w == 2
+                    and sub_words[1] in _INTERACTION_BEVERAGE_HEADS
+                    and sub_words[0].isalpha()
+                    and len(sub_words[0]) >= 3
+                    and sub_words[0] not in _INTERACTION_MODIFIER_STOPWORDS
+                    and not _is_honorific_or_location_token(raw_tokens, i, prepped)
+                )
+                if is_named_supp or is_beverage_phrase:
                     cand_span = prepped[s_idx : raw_tokens[i + extra_w - 1][2]].lower()
                     cand_end_idx = i + extra_w - 1
                     cand_end_char = raw_tokens[cand_end_idx][2]
                     break
-        if cand_end_idx == i and len(cand_span) < 3:
-            continue
+        if cand_end_idx == i:
+            if tok.isdigit() or tok in _OOV_NON_DRUG_WORDS:
+                continue
+            if tok in layman_phrases:
+                continue
+            if tok.endswith(("ing", "ly")):
+                continue
+            if _is_honorific_or_location_token(raw_tokens, i, prepped):
+                continue
+            if len(cand_span) < 3:
+                continue
 
         # English NP Head-Noun Guard: skip attributive modifiers before non-drug head nouns
         if cand_end_idx + 1 < n_tok and raw_tokens[cand_end_idx + 1][0] in _NP_HEAD_NOUN_GUARD:
@@ -1529,8 +1818,8 @@ def scan_drug_mentions(
         if cand_span in _NP_HEAD_NOUN_GUARD:
             continue
 
-        after_slice = low[cand_end_char : cand_end_char + 32]
-        before_slice = low[max(0, s_idx - 32) : s_idx]
+        after_slice = low[cand_end_char : cand_end_char + 36]
+        before_slice = low[max(0, s_idx - 48) : s_idx]
 
         sig_dose = bool(
             re.match(
@@ -1540,22 +1829,40 @@ def scan_drug_mentions(
             )
         )
         sig_stem = bool(_WHO_INN_STEM_RE.match(cand_span))
+        sig_after_interaction = bool(
+            _OOV_INTERACTION_VERB_AFTER_RE.match(after_slice)
+            and (cand_span in _CLINICAL_INTERACTION_SUBSTANCES or cand_end_idx > i or re.search(r"[a-z]+\d+", cand_span))
+        )
+        is_interaction_q_ctx = bool(_OOV_INTERACTION_QUESTION_CONTEXT_RE.search(low))
         sig_slot = bool(
             _OOV_PHARM_CUE_BEFORE_RE.search(before_slice)
+            or (is_interaction_q_ctx and _OOV_CONSUMPTION_CUE_BEFORE_RE.search(before_slice))
+            or sig_after_interaction
             or (
                 i >= 2
-                and raw_tokens[i - 1][0] == "and"
+                and raw_tokens[i - 1][0] in ("and", "or")
+                and not consumed[i - 1]
                 and consumed[i - 2]
+                and not re.search(r"[.!?;—–]", prepped[raw_tokens[i - 1][2] : s_idx])
+                and any(m.end == raw_tokens[i - 2][2] for m in mentions)
             )
         )
 
-        # Require >= 5 chars for single-word slot OOV (or alphanumeric like CoQ10/B12 or multi-word)
-        if cand_end_idx == i and len(cand_span) < 5 and not re.search(r"[a-z]+\d+", cand_span):
+        is_known_interaction_sub = cand_span in _CLINICAL_INTERACTION_SUBSTANCES
+        # Require >= 5 chars for single-word slot OOV (unless known interaction substance, alphanumeric like CoQ10/B12, or multi-word)
+        if (
+            cand_end_idx == i
+            and len(cand_span) < 5
+            and not is_known_interaction_sub
+            and not re.search(r"[a-z]+\d+", cand_span)
+        ):
             continue
 
-        # Multi-word named supplements always qualify when in pharmacy/interaction/dose context
+        # Multi-word named supplements/beverages & interaction substances qualify in pharmacy/interaction/dose context
         is_multi_supp = cand_end_idx > i
-        if sig_dose or sig_stem or (sig_slot and (len(cand_span) >= 5 or is_multi_supp or re.search(r"\d", cand_span))):
+        if sig_dose or sig_stem or (
+            sig_slot and (len(cand_span) >= 5 or is_multi_supp or is_known_interaction_sub or re.search(r"\d", cand_span))
+        ):
             for k in range(i, cand_end_idx + 1):
                 consumed[k] = True
             mentions.append(
@@ -1634,12 +1941,14 @@ def resolve_drugs(
         candidates: List[str] = list(words)
         for i in range(len(words) - 1):
             pair = (words[i], words[i + 1])
-            if any(w not in _COMMON_ENGLISH_WORDS for w in pair):
+            if _ngram_passes_boundary_guards(pair, fuzzy=False) and any(
+                w not in _COMMON_ENGLISH_WORDS for w in pair
+            ):
                 candidates.append(f"{pair[0]}{pair[1]}")
         for n in (3, 4):
             for i in range(len(words) - n + 1):
                 pieces = tuple(words[i : i + n])
-                if _should_concat_ngram(pieces):
+                if _ngram_passes_boundary_guards(pieces, fuzzy=False) and _should_concat_ngram(pieces):
                     candidates.append("".join(pieces))
 
         valid_candidates = []
@@ -1744,8 +2053,26 @@ class DeterministicNLUExtractor:
                     all_drugs.append(val)
 
             if intent == "interaction_query" and len(all_drugs) >= 2:
-                target_drugs = [all_drugs[0]]
-                co_drugs_asked = all_drugs[1:]
+                # Prefer the first patient-Rx or formulary drug as primary target so subject-first
+                # queries ("Does alcohol interact with apixaban?") match the patient's prescription.
+                rx_canon_set = {
+                    (self.kg.canonicalize(d) or d.lower()) for d in (patient_rx_drugs or [])
+                }
+                primary_val: Optional[str] = None
+                for dm in drug_mentions:
+                    val = dm.canonical if dm.kind in ("exact_formulary", "fuzzy_formulary", "ambiguous_lasa") else dm.surface
+                    if val in rx_canon_set or (dm.canonical and dm.canonical.lower() in rx_canon_set):
+                        primary_val = val
+                        break
+                if primary_val is None:
+                    for dm in drug_mentions:
+                        if dm.kind in ("exact_formulary", "fuzzy_formulary", "ambiguous_lasa"):
+                            primary_val = dm.canonical
+                            break
+                if primary_val is None:
+                    primary_val = all_drugs[0]
+                target_drugs = [primary_val]
+                co_drugs_asked = [d for d in all_drugs if d != primary_val]
             elif len(all_drugs) >= 1 and intent != "dosage_info":
                 target_drugs, negated_drugs = _split_negated_drugs(cleaned, all_drugs, kg=self.kg)
             else:
@@ -1758,7 +2085,7 @@ class DeterministicNLUExtractor:
                         layman_phrase = phrase
                         break
 
-        reported_reaction = bool(_SPOKEN_REACTION_RE.search(raw_transcript or "") or _SPOKEN_REACTION_RE.search(cleaned))
+        reported_reaction = has_spoken_reaction_disclosure(raw_transcript or "") or has_spoken_reaction_disclosure(cleaned)
         escalation = "none"
         if intent == "emergency":
             escalation = "emergency_911"
