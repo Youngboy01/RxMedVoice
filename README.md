@@ -1,10 +1,19 @@
-# RxVoice — Neuro-Symbolic Pharmacy Triage & Prescription Refill Voice Agent
+# RxVoice | Pharmacy voice pilot
 
-Built for the **TensorTonic Gradium Voice Challenge** and hardened into a production-safe, zero-silent-failure pharmacy voice agent powered by **Gradium TTS & STT**.
+RxVoice is a hackathon prototype for fictional prescription inquiries and refills. Use the [local trial guide](VOICE_DEMO.md) for Windows setup, interruption testing and offline verification.
 
-RxVoice keeps **100% of clinical decisions, safety vetoes, state writes, and pronunciation verification deterministic**, while isolating open-ended natural language understanding behind a strictly schema-constrained, cascading, **zero-PHI** NLU extractor.
+The pilot runs on localhost with temporary synthetic patient records, local Vosk speech recognition and verified Gradium audio clips. The separate Gemini extractor is evaluated with synthetic transcripts. No provider credentials are needed for the local trial. This build is for usability testing only and has no production authentication or durable receipt recovery.
 
----
+## Windows quick start
+
+Run in PowerShell from the repository root with uv installed.
+
+```powershell
+.\setup-pilot.ps1
+.\.venv\Scripts\python.exe -B serve.py
+```
+
+Open http://127.0.0.1:8787 in Chrome. Setup downloads local dependencies and the English model. The trial itself runs offline.
 
 ## Why RxVoice?
 
@@ -53,12 +62,12 @@ flowchart TD
 - **`rxvoice/emergency_gate.py`:** `< 0.5 ms` deterministic 4-route pre-auth reflex (`emergency_911 > emergency_988 > emergency_poison_control > pharmacist_handoff`) with span-scoped negation and asymmetric false-positive guards.
 - **`rxvoice/nlu_extractor.py`:** Zero-PHI, JSON-schema-constrained NLU cascading **Google Gemini** (`gemini-3.5-flash-lite`) $\to$ **NVIDIA NIM** (`nvidia/nemotron-3.5-bolt-e4b`) $\to$ **Hardened `DeterministicNLUExtractor`**, with per-thread keep-alive sessions, 3-state circuit breaker, and mandatory deterministic `post_validate_nlu_frame()`.
 - **`rxvoice/safety_gate.py` & `memory_store.py`:** Multi-turn `CallSession` with local zero-PHI Voice MFA (`Name + DOB`), SQLite freshness sync (`refresh_patient()`), Rx-ID/drug/dose reconciliation, allergy & Pro-DUR profile DDI vetoes, DEA `C-II` block, and `BEGIN IMMEDIATE` atomic SQLite commits with `75%` / `90%` `days_supply` early-refill windows.
-- **`rxvoice/normalizer.py` & `gradium_bridge.py`:** 10-pass ISMP-safe `ClinicalNormalizer`, Gradium REST/WebSocket streaming TTS, boosted STT, HIPAA `enable_disk_cache=False` toggle, dual `sync` / `async_audit` verification modes, and 6 typed Layer 4 verifiers (`check_critical_tokens()`).
+- **`rxvoice/normalizer.py` & `gradium_bridge.py`:** 10-pass ISMP-safe `ClinicalNormalizer`, Gradium REST/WebSocket streaming TTS, boosted STT, disk caching disabled by default, dual `sync` / `async_audit` verification modes, and 6 typed Layer 4 verifiers (`check_critical_tokens()`).
 - **`rxvoice/telemetry.py` & `eval_harness.py`:** Zero-PHI per-stage `TurnTelemetry`, Theme 1 A/B passage benchmark, 3-Gate Verification Rollout (`run_offline_pipeline_check`, `run_live_nlu_benchmark`, `run_single_live_smoke`), 12 single-turn + 2 multi-turn live call evals, direct SQLite backend state verification, 8 kHz + SNR noisy telephony perturbation, and `pass@k` / `pass^k` reliability reporting.
 
 ---
 
-## Live Evaluation Results (`fixes/project_updations`)
+## Historical evaluation results (`fixes/project_updations`)
 
 ### Offline Verification (`0` API Credits)
 - **Unit & Integration Suite:** **`103 / 103` passing** (`uv run python -m unittest discover -s tests -v`).
@@ -95,6 +104,10 @@ flowchart TD
 
 ```text
 RxMedVoice/
+├── VOICE_DEMO.md                    # Local trial and evaluation guide
+├── serve.py, trial.py, trial.html   # Loopback application and temporary stores
+├── listen.py                        # Offline Vosk transcription
+├── clips/                           # Verified fictional audio and timing records
 ├── README.md
 ├── pyproject.toml                  # uv project config (Python 3.11, gradium==0.6.5, requests)
 ├── uv.lock
@@ -117,7 +130,7 @@ RxMedVoice/
 ├── data/
 │   ├── pharmacy_kg.json            # Compiled Clinical Knowledge Graph (< 100 KB)
 │   └── pharmacy.db                 # SQLite WAL pharmacy database
-├── tests/                          # 103 deterministic offline unit & regression tests
+├── tests/                          # Offline tests (selected modules below)
 │   ├── test_core.py
 │   ├── test_emergency_gate.py
 │   ├── test_nlu_extractor.py
@@ -131,12 +144,4 @@ RxMedVoice/
 
 ---
 
-## Quick Start
-
-```bash
-uv sync
-uv run python -m unittest discover -s tests -v
-uv run python -m rxvoice.build_data
-```
-
-To run live Gradium/NLU evaluations, configure `GRADIUM_API_KEY`, `GEMINI_API_KEY`, and `NVIDIA_API_KEY` in `.env` (never committed) and use `rxvoice.eval_harness` or [notebooks/gradium-voice-challenge.ipynb](notebooks/gradium-voice-challenge.ipynb).
+See [the trial guide](VOICE_DEMO.md) for verification commands. The pilot passed 194 unit tests and 36 offline cases. The historical measurements above describe an earlier branch.
