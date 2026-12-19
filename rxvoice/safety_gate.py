@@ -780,6 +780,8 @@ def _build_resumed_frame_from_session(session: CallSession) -> NLUFrame:
             reported_allergy_or_reaction=saved.reported_allergy_or_reaction,
             form_role=saved.form_role, original=saved.original, product_count=saved.product_count,
             uncertain=saved.uncertain, inquiry_only=saved.inquiry_only, request_words=saved.request_words,
+            schedule_hint=saved.schedule_hint, indication_hint=saved.indication_hint,
+            speaker_mismatch=saved.speaker_mismatch,
         )
     return NLUFrame(
         cleaned_text="",
@@ -912,6 +914,180 @@ def _build_rx_product_spec(kg: PharmacyKG, rx: dict):
     )
     spec = kg.parse_product_spec(rx["drug_name"], allow_internal_brand_tokens=True, post_window=meta_str)
     return spec
+
+
+_SIG_SCHEDULE_PATTERNS: Dict[str, Tuple[re.Pattern, str]] = {
+    "night": (
+        re.compile(r"\b(?:nocte|qhs|hs|bedtime|at\s+night|every\s+night|evening)\b", re.IGNORECASE),
+        "at bedtime",
+    ),
+    "morning": (
+        re.compile(r"\b(?:qam|morning|in\s+the\s+morning)\b", re.IGNORECASE),
+        "in the morning",
+    ),
+    "twice_daily": (
+        re.compile(r"\b(?:bid|twice\s+daily|twice\s+a\s+day|two\s+times\s+daily)\b", re.IGNORECASE),
+        "twice daily",
+    ),
+    "before_meals": (
+        re.compile(r"\b(?:ac|before\s+meals?|before\s+breakfast|empty\s+stomach)\b", re.IGNORECASE),
+        "before meals",
+    ),
+    "with_food": (
+        re.compile(r"\b(?:pc|with\s+food|with\s+meals?|after\s+meals?)\b", re.IGNORECASE),
+        "with food",
+    ),
+    "as_needed": (
+        re.compile(r"\b(?:prn|as\s+needed)\b", re.IGNORECASE),
+        "as needed",
+    ),
+}
+
+
+def _resolve_contextual_profile_candidates(
+    ctx: PatientContext,
+    kg: PharmacyKG,
+    schedule_hint: str = "",
+    indication_hint: str = "",
+) -> Tuple[List[dict], str]:
+    """Resolve zero-PHI schedule/indication hints 100% locally against patient prescriptions.
+
+    Never auto-commits; callers must present candidates as a confirmation question.
+    """
+    active_rxs = [rx for rx in ctx.prescriptions if rx.get("status") == "active"]
+    pool = active_rxs if active_rxs else list(ctx.prescriptions)
+    if not pool:
+        return [], ""
+
+    candidates: List[dict] = []
+    clue_phrase = ""
+
+    if indication_hint:
+        patient_drugs = [rx["drug_name"] for rx in pool]
+        matched_drug = kg.resolve_layman_drugs(indication_hint, patient_drugs)
+        if matched_drug:
+            canon = (kg.canonicalize(matched_drug) or matched_drug).lower().strip()
+            candidates = [
+                rx for rx in pool
+                if (kg.canonicalize(rx["drug_name"]) or rx["drug_name"]).lower().strip() == canon
+            ]
+        if not candidates:
+            # Match indication hint against KG drug pharm classes directly
+            hint_low = indication_hint.lower().strip()
+            for rx in pool:
+                node = kg.get_drug(rx["drug_name"])
+                if node is not None:
+                    classes_text = " ".join(getattr(node, "classes", ()) or ()).lower()
+                    if hint_low and hint_low in classes_text:
+                        candidates.append(rx)
+
+    if schedule_hint and schedule_hint in _SIG_SCHEDULE_PATTERNS:
+        sig_pat, human_sched = _SIG_SCHEDULE_PATTERNS[schedule_hint]
+        search_pool = candidates if candidates else pool
+        sched_matches = [rx for rx in search_pool if sig_pat.search(rx.get("sig", ""))]
+        if sched_matches:
+            candidates = sched_matches
+            clue_phrase = human_sched
+
+    # Deduplicate by rx_id preserving order
+    deduped: List[dict] = []
+    seen_ids: Set[str] = set()
+    for rx in candidates:
+        rid = rx.get("rx_id", "")
+        if rid not in seen_ids:
+            seen_ids.add(rid)
+            deduped.append(rx)
+    return deduped, clue_phrase
+
+
+def _build_contextual_clarification(
+    *,
+    candidates: List[dict],
+    clue_phrase: str,
+    speaker_mismatch: bool,
+    frame: NLUFrame,
+    session: Optional[CallSession],
+    kg: PharmacyKG,
+) -> Tuple[ExtractedRequest, SafetyDecision]:
+    """Build a safe clarify_product decision from locally matched contextual candidates."""
+    prefix = (
+        "I have cleared the previous medication and did not process a refill. "
+        if speaker_mismatch
+        else ""
+    )
+    _clear_pending_session(session)
+    pending_intent = frame.intent if frame.intent in ("refill", "early_inquiry", "status", "dosage_info") else "refill"
+
+    if len(candidates) == 1:
+        cand = candidates[0]
+        drug = cand["drug_name"]
+        strength = cand.get("strength", "")
+        rx_code = cand.get("rx_id")
+        desc = f"{drug} {strength}".strip()
+        sched_suffix = f" that you take {clue_phrase}" if clue_phrase else ""
+        response_text = (
+            f"{prefix}Are you referring to your {desc} prescription{sched_suffix}? "
+            "Please confirm the medication name or prescription number."
+        )
+        if session is not None:
+            session.pending_action = "clarify_product"
+            session.pending_intent = pending_intent
+            session.clarification_until = time.monotonic() + 60
+            canon = kg.canonicalize(drug) or drug.lower().strip()
+            session.products = (canon,)
+        req = ExtractedRequest(frame.cleaned_text, frame.intent, None, None, [drug])
+        dec = SafetyDecision(
+            action="clarify_product",
+            rx_id=rx_code,
+            drug_name=drug,
+            response_text=response_text,
+            critical_tokens=[t for t in (drug, strength) if t],
+        )
+        return req, dec
+
+    if len(candidates) >= 2:
+        first = f"{candidates[0]['drug_name']} {candidates[0].get('strength', '')}".strip()
+        second = f"{candidates[1]['drug_name']} {candidates[1].get('strength', '')}".strip()
+        response_text = (
+            f"{prefix}You have more than one matching prescription on file: {first} and {second}. "
+            "Which one are you asking about?"
+        )
+        if session is not None:
+            session.pending_action = "clarify_product"
+            session.pending_intent = pending_intent
+            session.clarification_until = time.monotonic() + 60
+            session.products = tuple(
+                dict.fromkeys((kg.canonicalize(c["drug_name"]) or c["drug_name"].lower().strip()) for c in candidates[:3])
+            )
+        req = ExtractedRequest(
+            frame.cleaned_text,
+            frame.intent,
+            None,
+            None,
+            [c["drug_name"] for c in candidates[:2]],
+        )
+        dec = SafetyDecision(
+            action="clarify_product",
+            response_text=response_text,
+            critical_tokens=[candidates[0]["drug_name"], candidates[1]["drug_name"]],
+        )
+        return req, dec
+
+    response_text = (
+        f"{prefix}Please confirm whose profile we should check or tell me which of your own prescriptions you need, "
+        "or say pharmacist."
+    )
+    if session is not None:
+        session.pending_action = "clarify_product"
+        session.pending_intent = pending_intent
+        session.clarification_until = time.monotonic() + 60
+    req = ExtractedRequest(frame.cleaned_text, frame.intent, None, None, [])
+    dec = SafetyDecision(
+        action="clarify_product",
+        response_text=response_text,
+        critical_tokens=[],
+    )
+    return req, dec
 
 
 def _find_profile_rx_for_drug(
@@ -1676,7 +1852,7 @@ def _process_caller_request_core(
                 )
                 return req, esc_dec
 
-        if frame.intent == "cancel":
+        if frame.intent == "cancel" and not frame.speaker_mismatch:
             _clear_pending_session(session, reset_stalls=True)
             req = ExtractedRequest(
                 frame.cleaned_text,
@@ -1954,6 +2130,55 @@ def _process_caller_request_core(
         )
 
     patient_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
+
+    # Zero-PHI speaker-mismatch handler (e.g. "Actually no, that's my husband's medicine. I need the cholesterol one.")
+    # Always clears any pending offer/medication and asks to confirm a replacement locally (never auto-refilling).
+    if frame.speaker_mismatch:
+        _clear_pending_session(session)
+        cands, clue = _resolve_contextual_profile_candidates(
+            ctx,
+            kg,
+            schedule_hint=frame.schedule_hint,
+            indication_hint=frame.indication_hint or (frame.layman_symptom_or_class or ""),
+        )
+        if not cands and frame.target_drugs:
+            for td in frame.target_drugs:
+                rx_hit = _find_profile_rx_for_drug(kg, ctx.prescriptions, td)
+                if rx_hit is not None:
+                    cands.append(rx_hit)
+        return _build_contextual_clarification(
+            candidates=cands,
+            clue_phrase=clue,
+            speaker_mismatch=True,
+            frame=frame,
+            session=session,
+            kg=kg,
+        )
+
+    # Local schedule-hint contextual resolution (e.g. "I need the one I take at night"):
+    # Uses patient profile SIGs 100% locally to ask a safe confirmation question without auto-selecting.
+    if (
+        frame.schedule_hint
+        and not frame.rx_id
+        and not frame.target_drugs
+        and not frame.layman_symptom_or_class
+        and frame.intent in ("refill", "unknown", "status", "early_inquiry", "dosage_info")
+    ):
+        cands, clue = _resolve_contextual_profile_candidates(
+            ctx,
+            kg,
+            schedule_hint=frame.schedule_hint,
+            indication_hint=frame.indication_hint,
+        )
+        if cands:
+            return _build_contextual_clarification(
+                candidates=cands,
+                clue_phrase=clue,
+                speaker_mismatch=False,
+                frame=frame,
+                session=session,
+                kg=kg,
+            )
 
     products = session.products if session and time.monotonic() < session.clarification_until else ()
     needs_details = False

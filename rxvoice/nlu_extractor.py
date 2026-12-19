@@ -273,6 +273,9 @@ class NLUFrame:
     inquiry_only: bool = False
     request_words: Optional[str] = None
     product_count: int = 0
+    schedule_hint: str = ""
+    indication_hint: str = ""
+    speaker_mismatch: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -2024,6 +2027,120 @@ def resolve_drugs(
     return combined[0], combined
 
 
+_SCHEDULE_HINT_RULES: Tuple[Tuple[str, re.Pattern], ...] = (
+    (
+        "night",
+        re.compile(
+            r"\b(?:at\s+night|night[\s-]?time|before\s+bed|bedtime|every\s+night|"
+            r"nightly|in\s+the\s+evening|at\s+evening|night\s+(?:pill|med(?:ication|icine)?|one|tablet|capsule))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "morning",
+        re.compile(
+            r"\b(?:in\s+the\s+morning|every\s+morning|each\s+morning|"
+            r"morning\s+(?:pill|med(?:ication|icine)?|one|tablet|capsule))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "twice_daily",
+        re.compile(
+            r"\b(?:twice\s+(?:a\s+)?day|two\s+times\s+(?:a\s+)?day|morning\s+and\s+night)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "before_meals",
+        re.compile(
+            r"\b(?:before\s+(?:breakfast|meals?|eating)|on\s+an\s+empty\s+stomach|empty\s+stomach)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "with_food",
+        re.compile(
+            r"\b(?:with\s+(?:food|meals?|dinner|breakfast))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "as_needed",
+        re.compile(
+            r"\b(?:as\s+needed|when\s+i\s+need\s+it|only\s+when\s+needed)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_INDICATION_FALLBACK_PHRASES: Tuple[str, ...] = (
+    "blood thinner",
+    "blood pressure",
+    "blood sugar",
+    "cholesterol",
+    "water pill",
+    "thyroid",
+    "diabetes",
+    "antidepressant",
+    "anxiety",
+    "steroid",
+    "antibiotic",
+    "infection",
+    "heart rhythm",
+    "pain",
+)
+
+_SPEAKER_MISMATCH_RE = re.compile(
+    r"(?:\b(?:that'?s|this\s+is|it'?s)\s+(?:actually\s+)?(?:not\s+mine[,.\s]+(?:that'?s|it'?s)\s+)?"
+    r"(?:my\s+)?(?:husband'?s|wife'?s|spouse'?s|partner'?s|mom'?s|mother'?s|dad'?s|father'?s|"
+    r"son'?s|daughter'?s|child'?s|brother'?s|sister'?s|someone\s+else'?s)\b"
+    r"|\b(?:belongs?\s+to|prescribed\s+(?:to|for))\s+(?:my\s+)?(?:husband|wife|spouse|partner|"
+    r"mom|mother|dad|father|son|daughter|someone\s+else)\b"
+    r"|\b(?:not\s+my\s+(?:med(?:ication|icine)?|prescription|pill)|wrong\s+person'?s)\b)",
+    re.IGNORECASE,
+)
+
+_EARLY_INQUIRY_QUESTION_RE = re.compile(
+    r"\b(?:can\s+i|could\s+i|am\s+i\s+(?:able|eligible)\s+to|is\s+it\s+possible\s+to|"
+    r"would\s+i\s+be\s+able\s+to|may\s+i)\b.+\b(?:get|pick\s+up|collect|fill|refill)\b.+"
+    r"\b(?:early|earlier|sooner|ahead\s+of\s+time|a\s+(?:few|couple(?:\s+of)?)\s+days?\s+(?:early|earlier|sooner))\b",
+    re.IGNORECASE,
+)
+
+
+def extract_schedule_hint(text: str) -> str:
+    """Extract a zero-PHI dosing schedule clue from caller speech."""
+    if not text:
+        return ""
+    for label, pattern in _SCHEDULE_HINT_RULES:
+        if pattern.search(text):
+            return label
+    return ""
+
+
+def extract_indication_hint(text: str, kg: Optional[PharmacyKG] = None) -> str:
+    """Extract a zero-PHI condition/class clue from caller speech."""
+    if not text:
+        return ""
+    low = text.lower()
+    if kg is not None:
+        for phrase in sorted(kg.layman_index.keys(), key=len, reverse=True):
+            if re.search(rf"\b{re.escape(phrase)}\b", low):
+                return phrase
+    for phrase in _INDICATION_FALLBACK_PHRASES:
+        if re.search(rf"\b{re.escape(phrase)}\b", low):
+            return phrase
+    return ""
+
+
+def detect_speaker_mismatch(text: str) -> bool:
+    """Detect caller statements indicating a medication belongs to someone else."""
+    if not text:
+        return False
+    return bool(_SPEAKER_MISMATCH_RE.search(text))
+
+
 class DeterministicNLUExtractor:
     """Zero-network, < 1 ms hardened deterministic NLU extractor (offline/CI fallback)."""
 
@@ -2044,8 +2161,19 @@ class DeterministicNLUExtractor:
         all_rx_ids = extract_all_rx_ids(cleaned, patient_rx_ids=patient_rx_ids)
         rx_id = all_rx_ids[0] if all_rx_ids else None
         intent, preemption_flags = detect_intent_with_flags(cleaned)
-        # Offline requests to obtain supply early can only access a read-only path.
-        if intent == "unknown" and re.search(r"\b(?:pick up|collect)\b.+\bearly\b",cleaned,re.I):
+        # Question-framed early-pickup timing queries must route to read-only eligibility_info,
+        # while declarative requests ("wanted to pick up ... early") remain refill -> Pro-DUR.
+        raw_text_str = raw_transcript or ""
+        if (
+            intent in ("unknown", "refill")
+            and not preemption_flags
+            and (
+                _EARLY_INQUIRY_QUESTION_RE.search(cleaned)
+                or _EARLY_INQUIRY_QUESTION_RE.search(raw_text_str)
+            )
+        ):
+            intent = "early_inquiry"
+        elif intent == "unknown" and re.search(r"\b(?:pick up|collect)\b.+\bearly\b", cleaned, re.I):
             intent = "early_inquiry"
         if intent == "unknown" and prior_intent in VALID_INTENTS:
             intent = prior_intent
@@ -2116,6 +2244,9 @@ class DeterministicNLUExtractor:
                         break
 
         reported_reaction = has_spoken_reaction_disclosure(raw_transcript or "") or has_spoken_reaction_disclosure(cleaned)
+        schedule_hint = extract_schedule_hint(cleaned) or extract_schedule_hint(raw_text_str)
+        indication_hint = layman_phrase or extract_indication_hint(cleaned, kg=self.kg)
+        speaker_mismatch = detect_speaker_mismatch(raw_text_str) or detect_speaker_mismatch(cleaned)
         escalation = "none"
         if intent == "emergency":
             escalation = "emergency_911"
@@ -2146,6 +2277,10 @@ class DeterministicNLUExtractor:
             has_invalid_quantity=has_invalid_qty,
             preemption_flags=preemption_flags,
             reported_allergy_or_reaction=reported_reaction,
+            inquiry_only=(intent == "early_inquiry"),
+            schedule_hint=schedule_hint,
+            indication_hint=indication_hint,
+            speaker_mismatch=speaker_mismatch,
         )
 
 
@@ -2533,7 +2668,10 @@ class NeuralNLUExtractor:
                 request_words=parsed.get("request_words", ""),
                 product_count=len(parsed["names"]),
                 uncertain=parsed["uncertain"] or bool(strength and not match),
-                requested_strength=StrengthSpec(float(match[1]),match[2]) if match else None)
+                requested_strength=StrengthSpec(float(match[1]),match[2]) if match else None,
+                schedule_hint=parsed.get("schedule_hint", ""),
+                indication_hint=parsed.get("indication_hint", ""),
+                speaker_mismatch=bool(parsed.get("speaker_mismatch", False)))
 
         # Strict type & finiteness checks (C4)
         raw_em = parsed.get("emergency_signal", False)
@@ -3093,6 +3231,23 @@ def post_validate_nlu_frame(
         elif prior_intent in VALID_INTENTS:
             intent = prior_intent
 
+    # Ground zero-PHI contextual reference hints against raw/cleaned transcript
+    from .semantic import VALID_SCHEDULE_HINTS
+    raw_sched = frame.schedule_hint.strip().lower() if isinstance(frame.schedule_hint, str) else ""
+    final_schedule_hint = det.schedule_hint or (raw_sched if raw_sched in VALID_SCHEDULE_HINTS else "")
+    raw_ind = frame.indication_hint.strip().lower() if isinstance(frame.indication_hint, str) else ""
+    grounded_ind = ""
+    if raw_ind and (
+        re.search(rf"\b{re.escape(raw_ind)}\b", cleaned_text.lower())
+        or re.search(rf"\b{re.escape(raw_ind)}\b", (raw_transcript or "").lower())
+    ):
+        grounded_ind = raw_ind
+    final_indication_hint = grounded_ind or det.indication_hint or (layman or "")
+    final_speaker_mismatch = (
+        (isinstance(frame.speaker_mismatch, bool) and frame.speaker_mismatch)
+        or det.speaker_mismatch
+    )
+
     return NLUFrame(
         cleaned_text=cleaned_text,
         intent=intent,
@@ -3122,6 +3277,9 @@ def post_validate_nlu_frame(
                    (intent == "unknown" and validated_strength is not None and
                     bool(neural_targets) and kg is not None and
                     not any(kg.canonicalize(t) for t in neural_targets))),
+        schedule_hint=final_schedule_hint,
+        indication_hint=final_indication_hint,
+        speaker_mismatch=final_speaker_mismatch,
     )
 
 
