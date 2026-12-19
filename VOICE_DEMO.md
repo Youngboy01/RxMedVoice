@@ -25,15 +25,12 @@ Record anonymous participant number, task, success, time to playback, unnecessar
 
     .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
     .\.venv\Scripts\python.exe -B measure.py
-    .\.venv\Scripts\python.exe -B replay_dialogue.py
-    .\.venv\Scripts\python.exe -B disconnect_check.py
 
-The replay uses saved synthetic Gemini replies. The disconnect check deliberately discards a successful HTTP response, rejects duplicate confirmation and retrieves the receipt. Recovery is limited to the same authenticated session for 180 seconds and does not survive a process restart.
+Receipt recovery after a dropped response is verified in `tests/test_trial_local.py` and `tests/test_receipt.py`. Recovery is limited to the same authenticated session for 180 seconds and does not survive a process restart.
 
 ## Evidence and limits
 
 The pilot passed 194 tests and 36 offline cases. Five simulated sessions tested database isolation. A live five-person study remains outstanding. See [speaker attribution](AUDIO_SOURCES.md).
 
-- brief-comparison.json compares 29 historical Gemini inputs against the shorter prompt. Total tokens fell from 8,247 to 6,135. First actions and offer presence matched. One follow-up required more clarification.
 - clips/timings.jsonl records 11 synthetic Gradium readbacks. Median first PCM was 883 ms after voice lookup. Median time to verified output was 12.44 seconds. Local browser playback uses preverified recordings and does not measure live generation.
 - The HTTP server handles requests serially. This demonstration is unsuitable for real patient data or dispensing.

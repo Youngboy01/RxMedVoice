@@ -29,7 +29,8 @@ class Dialogues(_IsolatedStoreMixin, unittest.TestCase):
             nlu=self.agent if remote else self.local)[1]
 
     def replay(self, index, text=None, **changes):
-        sample, _, _, content = json.loads((Path("live") / f"{index}Q.json").read_text())
+        fixture = Path(__file__).resolve().parent / "fixtures" / "dialogue_replays" / f"{index}Q.json"
+        sample, _, _, content = json.loads(fixture.read_text())
         frame = dict(json.loads(content), **changes)
         body = {"choices": [{"message": {"content": json.dumps(frame)}}]}
         response = Mock(status_code=200, headers={}, content=json.dumps(body).encode())

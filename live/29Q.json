@@ -1,1 +1,0 @@
-["I picked up Eliquis last month and need another refill", 1117, {"completion_tokens": 60, "prompt_tokens": 187, "total_tokens": 247}, "{\"request_words\": \"need another refill\", \"intent\": \"refill\", \"items\": [{\"name\": \"Eliquis\", \"dose\": \"\", \"role\": \"target\"}], \"rx\": [], \"form\": \"none\", \"escalation\": \"none\", \"uncertain\": false}"]
