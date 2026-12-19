@@ -2200,16 +2200,21 @@ def _process_caller_request_core(
     if words is not None:
         require_confirmation = True
     # Only reuse the initial request for a known member of its product set (allowing non-LASA STT fuzzy resolution).
-    selected_canon = None
-    if len(frame.target_drugs) == 1:
-        selected_canon = kg.canonicalize(frame.target_drugs[0])
-        if selected_canon is None:
-            r_stat, r_cands = kg.resolve_term(frame.target_drugs[0], patient_rx_drugs=patient_rx_drugs)
+    selected_canons: Set[str] = set()
+    for td in frame.target_drugs:
+        c = kg.canonicalize(td)
+        if c is None:
+            r_stat, r_cands = kg.resolve_term(td, patient_rx_drugs=patient_rx_drugs)
             if r_stat == "resolved" and r_cands:
-                selected_canon = r_cands[0]
+                c = r_cands[0]
+        if c:
+            selected_canons.add(c)
+    selected_canon = next(iter(selected_canons)) if len(selected_canons) == 1 else None
     selected = (pending_question and followup == "refill" and selected_canon in products
-                and not frame.preemption_flags and not frame.uncertain
+                and not frame.preemption_flags
                 and not needs_details and not raw_transcript.rstrip().endswith("?"))
+    if selected and frame.uncertain:
+        frame.uncertain = False
     unsupported = (not selected and frame.intent == "refill" and words is not None and
                    (not words.strip() or words.strip().casefold() not in raw_transcript.casefold())
                    and not (pending_question and frame.inquiry_only))
@@ -2462,6 +2467,7 @@ def _process_caller_request_core(
             ]
             if filtered_targets:
                 resolved_targets = filtered_targets
+        resolved_targets = list(dict.fromkeys(resolved_targets))
 
     if len(resolved_targets) > 1 and intent not in ("dosage_info", "interaction_query"):
         is_lasa = any(

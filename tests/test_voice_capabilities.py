@@ -474,6 +474,45 @@ class TestZeroPhiContextualResolver(_IsolatedStoreMixin, unittest.TestCase):
         )
         self.assertEqual(dec_allergy.action, "blocked_allergy")
 
+        # Live-Gemini parity: uncertain=True on STT-misspelled "atrovastatin" + duplicate combo target
+        neural = NeuralNLUExtractor(gemini_api_key="offline", nvidia_api_key="")
+        client = Mock()
+        neural._get_session = lambda: client
+        hybrid = HybridNLUExtractor(kg=self.store.kg, neural=neural)
+
+        def _mock_gemini(payload_dict):
+            body = {"choices": [{"message": {"content": json.dumps(payload_dict)}}]}
+            resp = Mock(status_code=200, headers={}, content=json.dumps(body).encode())
+            resp.json.return_value = body
+            client.post.return_value = resp
+
+        s_hyb = CallSession(authenticated=True, bound_patient_id="P-101")
+        _mock_gemini({
+            "intent": "refill", "items": [{"name": "", "dose": "", "role": "unnamed"}],
+            "request_words": "", "rx": [], "form": "unresolved", "escalation": "none",
+            "uncertain": False, "schedule_hint": "night", "indication_hint": "", "speaker_mismatch": False,
+        })
+        _, h1 = process_caller_request("I need the one I take at night.", "P-101", self.store, session=s_hyb, nlu=hybrid, require_confirmation=True)
+        self.assertEqual(h1.action, "clarify_product")
+
+        _mock_gemini({
+            "intent": "refill", "items": [{"name": "atrovastatin", "dose": "20 mg", "role": "target"}],
+            "request_words": "", "rx": [], "form": "none", "escalation": "none",
+            "uncertain": True, "schedule_hint": "", "indication_hint": "", "speaker_mismatch": False,
+        })
+        _, h2 = process_caller_request("yes, atrovastatin 20 milligrams.", "P-101", self.store, session=s_hyb, nlu=hybrid, require_confirmation=True)
+        # Advances past clarify_product (confirm_refill or LASA safety disambiguation on typo)
+        self.assertIn(h2.action, ("confirm_refill", "lasa_disambiguate"))
+
+        s_hyb_p102 = CallSession(authenticated=True, bound_patient_id="P-102")
+        _mock_gemini({
+            "intent": "refill", "items": [{"name": "amoxicillin-clavulanate", "dose": "", "role": "target"}],
+            "request_words": "refill", "rx": [], "form": "none", "escalation": "none",
+            "uncertain": False, "schedule_hint": "", "indication_hint": "", "speaker_mismatch": False,
+        })
+        _, h_allergy = process_caller_request("can you refill my amoxicillin clavulinate?", "P-102", self.store, session=s_hyb_p102, nlu=hybrid, require_confirmation=True)
+        self.assertEqual(h_allergy.action, "blocked_allergy")
+
 
 if __name__ == "__main__":
     unittest.main()
