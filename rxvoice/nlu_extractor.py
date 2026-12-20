@@ -784,8 +784,65 @@ def clean_disfluencies(transcript: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+# Identifier grammar is separate from cardinal doses. Retain every digit,
+# including leading zeroes. Never complete an identifier from a chart.
+_RX_ANCHOR = re.compile(
+    r"\b(?:(?:r|are|our)[\s,.-]*(?:x|ex)|(?:prescription|script)(?:\s+number)?|refill\s+number)"
+    r"(?![a-z])(?:\s+(?:number|no\.?|dash|hyphen))?[\s,:#-]*", re.I)
+_REPEAT_DIGIT = re.compile(
+    r"\b(double|triple)\s+(" + "|".join(_SPOKEN_DIGITS) + r"|[0-9])\b", re.I)
+
+
+def expand_identifier_repetitions(text):
+    """Expand only within an anchored sequence, never 'double my dose'."""
+    def expand(m):
+        word = m[2].lower()
+        return _SPOKEN_DIGITS.get(word, word) * (2 if m[1].lower() == "double" else 3)
+
+    pattern = r"(?:(?:double|triple)\s+)?(?:" + "|".join(_SPOKEN_DIGITS) + r"|[0-9]+)\b"
+    run = re.compile(r"(?:" + pattern + r"[\s,-]*)+", re.I)
+    parts, pos = [], 0
+    for anchor in _RX_ANCHOR.finditer(text):
+        seq = run.match(text, anchor.end())
+        if seq:
+            parts.extend((text[pos:seq.start()], _REPEAT_DIGIT.sub(expand, seq.group())))
+            pos = seq.end()
+    return "".join(parts) + text[pos:]
+
+
+def unresolved_identifier(text, profile_ids):
+    """A partial/ambiguous number must not disappear behind a valid medication name."""
+    normalized = _normalize_spoken_rx_digits(text)
+    suffixes = [code.rsplit("-", 1)[-1] for code in profile_ids]
+    for anchor in _RX_ANCHOR.finditer(normalized):
+        tail = normalized[anchor.end():]
+        run = re.match(r"[0-9]+(?:[\s,-]+[0-9]+)*", tail)
+        if not run:
+            continue
+        rest = tail[run.end():]
+        decimal_dose = re.match(r"(?:\.\d+|\s+point\s+(?:\d+\s*)+)" + _DOSE_UNIT_LOOKAHEAD, rest, re.I)
+        if decimal_dose and re.search(r"[\s,-]", run.group()):
+            # A separated decimal followed by a unit is a dose. Never trim a decimal ID.
+            rest = rest[decimal_dose.end():]
+        if re.match(r"(?:\.\d|\s+(?:point|dot|double|triple)\b)", rest, re.I):
+            return True
+        digits = re.sub(r"\D", "", run.group())
+        if decimal_dose or re.match(_DOSE_UNIT_LOOKAHEAD, rest, re.I):
+            # A separated final quantity belongs to the unit, not the identifier.
+            parts = re.split(r"[\s,-]+", run.group())
+            if len(parts) == 1:
+                if anchor.group().strip().lower() in ("script", "prescription"):
+                    continue
+                return True
+            digits = "".join(parts[:-1])
+        if suffixes.count(digits) != 1:
+            return True
+    return False
+
+
 def _normalize_spoken_rx_digits(text: str) -> str:
     """Convert spoken digit words, teens, compound tens ('forty ninety-two' -> '40 92'), and 'dash'/'hyphen'."""
+    text = expand_identifier_repetitions(text)
     out = re.sub(r"\b(?:dash|hyphen)\b", "-", text, flags=re.IGNORECASE)
 
     def _replace_tens(m: re.Match) -> str:

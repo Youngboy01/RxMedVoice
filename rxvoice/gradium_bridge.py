@@ -54,7 +54,7 @@ from typing import (
 import requests
 
 from .knowledge_graph import DEFAULT_KG_PATH, PharmacyKG, _phonetic_key, poca_similarity
-from .normalizer import ClinicalNormalizer
+from .normalizer import ClinicalNormalizer, spell_identifier_digits
 from .telemetry import configure_zero_phi_logger
 
 API_BASE = "https://api.gradium.ai/api"
@@ -2729,6 +2729,7 @@ class GradiumBridge:
 
         json_cfg: dict = {"language": self.language}
         if keywords:
+            json_cfg["delay_in_frames"] = 16
             json_cfg["keywords"] = {
                 "words": keywords[:500],
                 "boost": keyword_boost,
@@ -3287,6 +3288,8 @@ class GradiumBridge:
                 retry_spoken = spoken
                 retry_padding = 0.8
 
+            # Change the acoustic rendering on retry, keeping identifier semantics exact.
+            retry_spoken = spell_identifier_digits(retry_spoken)
             retry_count = 1
             retry_wav, retry_ttfa, tts_ms_retry = self._synthesize_once(
                 retry_spoken,

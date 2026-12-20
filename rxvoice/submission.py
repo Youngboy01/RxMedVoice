@@ -171,7 +171,11 @@ class PharmacyDemo:
             raise RuntimeError("Enable live speech explicitly first.")
         if self.pending:
             self.acknowledge(self.pending, False)
-        transcript, ms = self.bridge.stt_wav(wav)
+        # Only generic formulary vocabulary, never chart-specific identifiers or counts.
+        terms = self.store.kg.get_stt_boost_terms()
+        keywords = list(dict.fromkeys(word for term in terms for word in term.split()
+                                      if word.isalpha() and len(word) >= 4))
+        transcript, ms = self.bridge.stt_wav(wav, keywords=keywords[:500], keyword_boost=2.0)
         result = self.turn(transcript)
         result.stt_ms = ms
         # No network wait once an emergency is detected.

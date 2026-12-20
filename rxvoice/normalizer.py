@@ -282,6 +282,16 @@ def _spell_alphanumeric(code: str) -> str:
     return " ".join(tokens)
 
 
+def spell_identifier_digits(text: str) -> str:
+    """Alternate rendering for normalized, comma-paced IDs only. Leave doses untouched."""
+    names = "zero one two three four five six seven eight nine".split()
+    return re.sub(
+        r"\b(?:[A-Z] ){1,4}[A-Z], [0-9](?:, [0-9]){2,9}\b",
+        lambda m: re.sub("[0-9]", lambda d: names[int(d.group())], m.group()),
+        text,
+    )
+
+
 def _spell_rx_id(prefix: str, digits: str) -> str:
     """Spell prescription ID prefix and comma-pace digits of any length for clear TTS."""
     pfx = " ".join(prefix.upper())

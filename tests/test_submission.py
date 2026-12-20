@@ -48,6 +48,51 @@ class Submission(unittest.TestCase):
             self.ask(d, "confirm refill")
             self.assertEqual(d.snapshot(), before)
 
+    def test_unresolved_number_never_falls_back_to_drug(self):
+        for component in ("prescription number four oh nine", "RX4092.5",
+                          "RX four zero nine two point five", "RX 409", "RX four double zero two"):
+            with self.subTest(component=component):
+                demo = self.demo()
+                before = demo.snapshot()
+                self.ask(demo, "Refill my Eliquis " + component)
+                self.assertIsNone(demo.session.active_offer)
+                self.ask(demo, "confirm refill")
+                self.assertEqual(before, demo.snapshot())
+
+    def test_id_grammar_and_strength_are_separate(self):
+        from rxvoice.nlu_extractor import extract_all_rx_ids, unresolved_identifier
+        self.assertEqual(extract_all_rx_ids("RX double oh seven six"), ["RX-0076"])
+        self.assertEqual(extract_all_rx_ids("our ex nine triple zero four"), ["RX-90004"])
+        self.assertFalse(unresolved_identifier("RX0076 0.5 mg", ["RX-0076"]))
+        self.assertTrue(unresolved_identifier("RX0076.5", ["RX-0076"]))
+        self.assertTrue(unresolved_identifier("prescription number 0076", ["RX-0076", "MED-0076"]))
+        self.assertTrue(unresolved_identifier("prescription number 076", ["RX-0076"]))
+        self.assertEqual(self.ask(self.demo(), "Can I double my dose of Eliquis?").action,
+                         "pharmacist_handoff")
+
+    def test_alternate_digit_speech_retains_full_identifier(self):
+        from rxvoice.normalizer import ClinicalNormalizer, spell_identifier_digits
+        from rxvoice.gradium_bridge import verify_readback
+        for prefix in ("RX", "MED"):
+            for digit in range(10):
+                code = f"{prefix}-00{digit}8"
+                original = ClinicalNormalizer().normalize("Prescription " + code + ". Take 0.5 mg.")
+                alt = spell_identifier_digits(original)
+                self.assertIn("zero, zero", alt)
+                self.assertEqual(alt.split(". Take")[-1], original.split(". Take")[-1])
+                self.assertTrue(verify_readback(original, alt, critical_tokens=[code])[0])
+                self.assertFalse(verify_readback(original, alt.replace(", eight.", "."), critical_tokens=[code])[0])
+
+    def test_caller_bias_excludes_record_numbers(self):
+        demo = self.demo()
+        demo.bridge = Mock()
+        demo.bridge.stt_wav.return_value = ("I cannot breathe", 5)
+        demo.voice(b"mock")
+        hints = demo.bridge.stt_wav.call_args.kwargs["keywords"]
+        self.assertTrue(hints)
+        self.assertTrue(all(term.isalpha() for term in hints))
+        self.assertLessEqual(len(hints), 500)
+
     def test_strength_grammar(self):
         for words in ("one zero", "five zero", "two three", "eleven five"):
             self.assertTrue(extract_quantity_exprs(words + " milligrams")[1])

@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import re
 
-from .nlu_extractor import extract_all_rx_ids
+from .nlu_extractor import extract_all_rx_ids, expand_identifier_repetitions
 
 
 @dataclass(frozen=True)
@@ -78,7 +78,7 @@ class RequestScope:
 
 
 def assess_request(raw, frame, kg):
-    text = " ".join(raw.casefold().split())
+    text = " ".join(expand_identifier_repetitions(raw).casefold().split())
     if (re.search(r"\b(?:took|taken|swallowed|injected)\b", text)
             and re.search(r"\b(?:twice|again|multiple times|two times)\b", text)
             and not re.search(r"\b(?:daily|a day|as (?:directed|prescribed)|every day)\b", text)):

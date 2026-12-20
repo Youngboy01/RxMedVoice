@@ -2848,7 +2848,8 @@ def _process_caller_request_core(
             action="not_found",
             drug_name=best_drug,
             rx_id=rx_id,
-            response_text="I could not find a matching prescription on your profile. Please contact a pharmacist directly.",
+            response_text=("I could not match that prescription number. Please repeat the full number one digit at a time."
+                           if rx_id else "I could not find a matching prescription on your profile. Please contact a pharmacist directly."),
             critical_tokens=[],
         )
         return req, _finalize_session_decision(
@@ -2860,6 +2861,12 @@ def _process_caller_request_core(
     rx_code = matched_rx["rx_id"]
 
     # -----------------------------------------------------------------------
+    from .nlu_extractor import unresolved_identifier
+    if unresolved_identifier(request_text, [r["rx_id"] for r in ctx.prescriptions]):
+        _clear_pending_session(session)
+        return req, SafetyDecision(action="clarify_product",
+            response_text="I could not verify the full prescription number. Please repeat your request with each digit separately.")
+
     # Gate 4: Conservation-of-Semantics Allergy, H2 Active/Reviewed SIG,
     #         Exhaustive Interaction Screener, C10 Schedule, Pro-DUR, M5 SIG
     # -----------------------------------------------------------------------
