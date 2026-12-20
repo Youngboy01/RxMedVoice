@@ -41,7 +41,7 @@ def local_alert(decision):
 class ContestBudget:
     """Same conservative reservations as live_gradium_probe. Never create a fresh ledger."""
     def __init__(self):
-        self.path = Path(__file__).resolve().parents[1] / ".agents" / ".gradium_5k_budget.db"
+        self.path = Path.cwd().resolve() / ".agents" / ".gradium_5k_budget.db"
         if not self.path.is_file() or self.path.is_symlink():
             raise BudgetExceededError("Existing shared credit ledger unavailable. Use offline replay.")
 

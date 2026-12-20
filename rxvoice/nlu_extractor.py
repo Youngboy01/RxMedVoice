@@ -1422,7 +1422,7 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
         is_dosage_cue = bool(
             re.search(
                 r"\b(?:how\s+many(?!\s+refills?)|how\s+should|when\s+should\s+i\s+take|can\s+i\s+take|should\s+i|"
-                r"is\s+it\s+(?:safe|okay)|what\s+if|dosage|dose|warning|interaction|interact|"
+                r"is\s+it\s+(?:safe|okay)|what\s+if|dosage|dose|instructions?|directions?|warning|interaction|interact|"
                 r"side\s+effect|with\s+it|without\s+food|with\s+food)\b",
                 masked,
             )

@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from rxvoice.submission import PharmacyDemo, IntentOnly, ContestBudget, BudgetExceededError
-from rxvoice.nlu_extractor import NeuralNLUExtractor, extract_quantity_exprs, extract_requested_strength
+from rxvoice.nlu_extractor import NLUFrame, NeuralNLUExtractor, extract_quantity_exprs, extract_requested_strength
 
 
 class Submission(unittest.TestCase):
@@ -51,6 +51,9 @@ class Submission(unittest.TestCase):
             "I took my Eliquis twice": "pharmacist_handoff",
             "I need a pharmacist": "pharmacist_handoff",
             "Refill RX4092 for my wife": "clarify_product",
+            "My wife needs a refill of RX4092": "clarify_product",
+            "Refill RX4092 on December 26": "unsupported",
+            "Can I take 10 mg of Eliquis instead of 5 mg?": "pharmacist_handoff",
             "Refill RX4092 for john": "clarify_product",
             "Refill my antibiotic RX4092": "clarify_mismatch",
             "Refill RX4092 tomorrow, do not refill it today": "unsupported",
@@ -110,6 +113,52 @@ class Submission(unittest.TestCase):
         self.assertIsNone(d.session.active_offer)
         self.ask(d, "confirm refill")
         self.assertEqual(d.snapshot()["refills"]["RX-4092"], 2)
+
+    def test_model_cannot_erase_local_constraints(self):
+        d = self.demo(gemini_key="offline")
+        # Each response assumes the most permissive provider interpretation.
+        with patch.object(NeuralNLUExtractor, "extract", side_effect=lambda *a, **k:
+                          NLUFrame("refill", "refill", request_words="refill", source="gemini")) as remote:
+            before = d.snapshot()
+            self.ask(d, "I swallowed too much insulin and need a refill")
+            remote.assert_not_called()
+            for request in ("Refill RX4092 for another person", "Refill RX4093 next month",
+                            "Refill Eliquis five zero milligrams RX4092", "Do I have to refill RX4093?"):
+                with self.subTest(request=request):
+                    self.ask(d, request)
+                    self.assertIsNone(d.session.active_offer)
+                    self.ask(d, "confirm refill")
+                    self.assertEqual(d.snapshot(), before)
+            self.assertEqual(self.ask(d, "Refill RX4093").action, "confirm_refill")
+
+    def test_emergency_does_not_wait_for_cloud_synthesis(self):
+        d = self.demo()
+        d.bridge = Mock()
+        for text, action in (("I cannot breathe", "emergency_911"),
+                             ("I took too much insulin", "emergency_poison_control"),
+                             ("I want to end my life", "emergency_988")):
+            d.bridge.stt_wav.return_value = (text, 1)
+            turn = d.voice(b"mock input")
+            self.assertEqual(turn.decision.action, action)
+            self.assertTrue(turn.audio.startswith(b"RIFF"))
+            self.assertEqual(turn.verification, "local alert")
+        d.bridge.speak_and_verify.assert_not_called()
+
+    def test_recorded_turn_and_interrupted_receipt(self):
+        d = self.demo()
+        d.bridge = Mock()
+        d.bridge.stt_wav.side_effect = [("Refill RX4093", 1), ("confirm refill", 1)]
+        d.bridge.speak_and_verify.side_effect = [
+            Mock(verification_status="verified", wav_bytes=b"fixture", roundtrip_transcript="mock"),
+            TimeoutError,
+        ]
+        first = d.voice(b"request")
+        d.acknowledge(first, True)
+        done = d.voice(b"confirmation")
+        self.assertIsNone(done.audio)
+        self.assertEqual(done.decision.action, "refill_confirmed")
+        self.assertEqual(d.receipt().decision.response_text, done.decision.response_text)
+        self.assertEqual(d.snapshot()["refills"]["RX-4093"], 2)
 
     def test_budget_is_cumulative(self):
         with tempfile.TemporaryDirectory() as tmp:

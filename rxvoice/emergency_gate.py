@@ -593,7 +593,7 @@ _OVERDOSE_RULES: Tuple[_RuleSpec, ...] = (
     _RuleSpec(
         "overdose_ingestion", "excess_exposure",
         re.compile(
-            r"\b(?:took|taken|swallowed|ingested|gave|injected|used|drank|administered)"
+            r"\b(?:took|taken|swallowed|ingested|gave|injected|used|drank|administered|had)"
             r"\s+(?:\w+\s+){0,3}?(?:too\s+(?:much|many)|more\s+than\s+"
             r"(?:(?:i|he|she|was|were|the|my)\s+){0,3}(?:prescribed|directed|recommended|should|usual))"
             r"\b(?!\s+(?:time|money|water|food|coffee|sugar|photos|pictures)\b)"

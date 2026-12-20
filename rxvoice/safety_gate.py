@@ -2163,7 +2163,8 @@ def _process_caller_request_core(
 
     # Check the original words even when the model drops a qualifier or suggests a write.
     from .request_policy import assess_request, conflicts_with_class
-    restriction = assess_request(raw_transcript, frame, kg)
+    request_text = frame.original if resumed_from_mfa else raw_transcript
+    restriction = assess_request(request_text, frame, kg)
     if restriction:
         _clear_pending_session(session)
         return (ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, None, frame.target_drugs),
@@ -3009,7 +3010,7 @@ def _process_caller_request_core(
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
-    if conflicts_with_class(raw_transcript, drug, kg):
+    if conflicts_with_class(request_text, drug, kg):
         _clear_pending_session(session)
         return req, SafetyDecision(action="clarify_mismatch",
             response_text="The medication description does not match the prescription. Please check the name and number on the label.")

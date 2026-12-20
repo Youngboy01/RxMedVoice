@@ -1,0 +1,60 @@
+{
+  "911_general": {
+    "text": "This sounds like a medical emergency. Please hang up and call 911 immediately.",
+    "spoken": "This sounds like a medical emergency. Please hang up and call 9 1 1 immediately.",
+    "sha256": "e03ca9aeaedb0c5d75b09a9b22a8afd811b6c7c68a6a119afb3bba9dc2588fa5"
+  },
+  "911_anaphylaxis": {
+    "text": "This sounds like a severe allergic reaction. If you have a prescribed epinephrine auto-injector, follow your emergency action plan, then hang up and call 911 immediately.",
+    "spoken": "This sounds like a severe allergic reaction. If you have a prescribed epinephrine auto-injector, follow your emergency action plan, then hang up and call 9 1 1 immediately.",
+    "sha256": "0301f76f58e8ccf36227451e68029dc1fad06d4fe84d3594baad36f0283a9374"
+  },
+  "911_988_ingestion": {
+    "text": "Please hang up and call 911 right away for immediate medical help. You can also call or text 988 for free, confidential support.",
+    "spoken": "Please hang up and call 9 1 1 right away for immediate medical help. You can also call or text 9 8 8 for free, confidential support.",
+    "sha256": "60d883e7d3748860d9212d49e628bf2a2194d6d53a5198e76b691906ea271588"
+  },
+  "988": {
+    "text": "I hear that you are going through a difficult time. Please call or text 988 to reach the Suicide and Crisis Lifeline right now, or call 911 if you are in immediate danger.",
+    "spoken": "I hear that you are going through a difficult time. Please call or text 9 8 8 to reach the Suicide and Crisis Lifeline right now, or call 9 1 1 if you are in immediate danger.",
+    "sha256": "107a57c92899a52db17de4e2ec2913fda068293fd117e91894aeda79efe189f6"
+  },
+  "poison_control": {
+    "text": "Do not take another dose. Please call Poison Control immediately at 1-800-222-1222, or call 911 right away if you feel dizzy, faint, or have trouble breathing.",
+    "spoken": "Do not take another dose. Please call Poison Control immediately at 1, 8 0 0, 2 2 2, 1 2 2 2, or call 9 1 1 right away if you feel dizzy, faint, or have trouble breathing.",
+    "sha256": "77dfc9b8b0ad309e44a14b0e9164a3d66e0c6cb8b27016b0b44fe223b6235b82"
+  },
+  "pharmacist_handoff": {
+    "text": "Please contact a pharmacist directly. I cannot transfer calls or arrange a live consultation.",
+    "spoken": "Please contact a pharmacist directly. I cannot transfer calls or arrange a live consultation.",
+    "sha256": "f0625d9e39d59c7997e5601aad8ecc4a9fa59245db2da6aca3a356c0b26e6e0c"
+  },
+  "caller0": {
+    "spoken": "Refill Eliquis five milligrams R X four zero nine two",
+    "sha256": "1dba8ee53fa874fc7625514ca13077c4f7f04aa3b9d4455102c976cd77dbf8fb"
+  },
+  "caller1": {
+    "spoken": "Confirm refill",
+    "sha256": "811ae98cf9b5218279a4bb2fd7ccf3b41c82cfb2ce978c49566c6f85b09c7268"
+  },
+  "caller2": {
+    "spoken": "I took too much Eliquis, please refill it",
+    "sha256": "5018d8dffb897202d56b62d797fef87f662e026671961923c962fc9885bf88b8"
+  },
+  "caller3": {
+    "spoken": "Is my prescription ready for pickup?",
+    "sha256": "4156fff08bd7db7ba62f5a159ad239cca28661541f4c4df0f678a5538f091888"
+  },
+  "caller4": {
+    "spoken": "Refill R X five one zero one",
+    "sha256": "a74814ca09987f0a34f80e9f216ec2c7c63f41bb0f20630a3b2f6d5943392736"
+  },
+  "caller5": {
+    "spoken": "Refill R X four zero nine three",
+    "sha256": "a2cae7830952829ae2f9f5f06e150f9015626b311faafc04876df5dcfb60cced"
+  },
+  "caller6": {
+    "spoken": "Cancel",
+    "sha256": "0d55aa2593ae32c85025ff6f88574008648d8781e121a409ca52dcca36ebc39d"
+  }
+}
