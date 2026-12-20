@@ -1465,7 +1465,11 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
             affirmed.add("complaint")
         if is_interaction_cue:
             affirmed.add("interaction_query")
-        if is_dosage_cue or re.search(
+        count_request = re.search(
+            r"\bhow many (?:more )?(?:refills?|renewals?|times\b.{0,36}\b(?:refill|renew))\b", masked)
+        if count_request:
+            affirmed.add("status")
+        elif is_dosage_cue or re.search(
             r"\bhow\s+(?:do|should|can|am)\s+i\s+(?:supposed\s+to\s+)?(?:take|use|apply|inject)\b", masked
         ):
             affirmed.add("dosage_info")

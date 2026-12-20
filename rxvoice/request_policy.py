@@ -27,14 +27,14 @@ _RECIPIENT = re.compile(
 _MONTHS = "january february march april may june july august september october november december".split()
 _MONTH = "(?:" + "|".join(m[:3] + "(?:" + m[3:] + ")?" for m in _MONTHS) + ")"
 _FUTURE = re.compile(
-    r"\b(?:tomorrow|later|next (?:week|month)|in \d+ (?:days?|weeks?)|"
+    r"\b(?:tomorrow|later|next (?:week|month)|(?:in|after) (?:\d+|[a-z-]+(?: [a-z-]+)?) (?:hours?|days?|weeks?|months?)|"
     rf"{_MONTH}\s+\d{{1,2}}(?:st|nd|rd|th)?|\d{{1,2}}/\d{{1,2}}(?:/\d{{2,4}})?|"
     r"(?:on |next )?(?:mon|tues|wednes|thurs|fri|satur|sun)day|not (?:today|now)|schedule)\b"
 )
-_READINESS = re.compile(r"\b(?:ready|prepared|available for (?:collection|pick ?up)|pickup time)\b")
+_READINESS = re.compile(r"\b(?:ready|prepared|waiting (?:for me |at )|available for (?:collection|pick ?up)|pickup time)\b")
 _ELIGIBILITY = re.compile(
     r"\b(?:(?:can|may|could|should|must) i |do i (?:have|need) to |am i (?:eligible|able) to )"
-    r"(?:refill|renew)\b"
+    r"(?:refill|renew)\b|\b(?:eligible|due|qualify|allowed)\s+(?:for|to)\b"
 )
 
 
