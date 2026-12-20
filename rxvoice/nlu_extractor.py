@@ -267,6 +267,15 @@ class NLUFrame:
     has_invalid_quantity: bool = False
     preemption_flags: List[str] = field(default_factory=list)
     reported_allergy_or_reaction: bool = False
+    form_role: str = "none"
+    uncertain: bool = False
+    original: str = ""
+    inquiry_only: bool = False
+    request_words: Optional[str] = None
+    product_count: int = 0
+    schedule_hint: str = ""
+    indication_hint: str = ""
+    speaker_mismatch: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -748,6 +757,14 @@ def clean_disfluencies(transcript: str) -> str:
     matches = list(_EDIT_MARKER_RE.finditer(text))
     if matches:
         corrected_tail = re.sub(r"^[,\.\?!;—–\-\s]+", "", text[matches[-1].end() :]).strip()
+        # For an explicit scalar-to-scalar edit, replace only the prior quantity.
+        before = text[:matches[-1].start()].rstrip(" ,;")
+        replacement = _QTY_SEQ_RE.fullmatch(corrected_tail.rstrip(".!?"))
+        if replacement and replacement["u1"] and not replacement["u2"] and len(matches)==1:
+            prior = [m for m in _QTY_SEQ_RE.finditer(before) if m["u1"]]
+            if len(prior)==1 and prior[0].end()==len(before) and not prior[0]["u2"] and (
+                    _canon_unit_and_dim(prior[0]["u1"]) == _canon_unit_and_dim(replacement["u1"])):
+                return before[:prior[0].start()] + corrected_tail
         if corrected_tail and not _NON_CONTENT_TAIL_RE.match(corrected_tail):
             if not re.search(r"\b(refill|renew|take|dose|dosage|status|check)\b", corrected_tail, re.I):
                 prefix = text[: matches[0].start()]
@@ -790,7 +807,12 @@ def extract_all_rx_ids(text: str, patient_rx_ids: Optional[List[str]] = None) ->
     if not text:
         return []
     # Reject non-ASCII digits attached to letters/hyphens (e.g. "RX-４０９２")
-    normalized = _normalize_spoken_rx_digits(text)
+    # Prevent digit normalization joining a spoken strength to a complete Rx.
+    def split_quantity(m):
+        if m["u1"] and m.start() and text[:m.start()].rstrip(" ,")[-1:].isdigit():
+            return "; " + m.group()
+        return m.group()
+    normalized = _normalize_spoken_rx_digits(_QTY_SEQ_RE.sub(split_quantity,text))
     found: List[str] = []
     seen_upper: Set[str] = set()
 
@@ -867,6 +889,10 @@ def extract_all_rx_ids(text: str, patient_rx_ids: Optional[List[str]] = None) ->
     return found
 
 
+def _id_token(value: str) -> str:
+    return "".join(c for c in value.casefold() if c.isalnum())
+
+
 def extract_rx_id(text: str, patient_rx_ids: Optional[List[str]] = None) -> Optional[str]:
     """Extract primary positive-syntax Rx ID (or None on unanchored bare numbers)."""
     all_ids = extract_all_rx_ids(text, patient_rx_ids=patient_rx_ids)
@@ -882,6 +908,14 @@ def _parse_spoken_integer_tokens(tokens: List[str]) -> Optional[int]:
     """Parse spoken English integer (0..999,999) from word tokens."""
     if not tokens:
         return None
+    # Never add adjacent dictated digits into a medication strength.
+    words = [t.lower() for t in tokens if t.lower() != "and"]
+    small = set(_NUMBER_WORD_ONES) | set(_NUMBER_WORD_TEENS) | set(_NUMBER_WORD_TENS)
+    for left, right in zip(words, words[1:]):
+        if left in small and right in small and not (
+            left in _NUMBER_WORD_TENS and _NUMBER_WORD_ONES.get(right, 0) > 0
+        ):
+            return None
     total = 0
     current = 0
     saw_any = False
@@ -1380,7 +1414,7 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
                 r"what\s+if\s+i\s+(?:take|drink|eat|have|use)|"
                 r"take)\b.*\b(?:with|while\s+(?:taking|on)|when\s+taking|on)\s+"
                 r"(?!(?:(?:my|the|some|an?)\s+)?(?:(?:heavy|light|small|large|full|cold|warm|hot)\s+)?"
-                r"(?:food|water|meals?|breakfast|lunch|dinner|empty\s+stomach)\b)"
+                r"(?:food|(?:glass of )?water|meals?|breakfast|lunch|dinner|empty\s+stomach)\b)"
                 r"(?:(?:my|the|some|an?)\s+)?(?:it\b|st\.?\s+john|[a-zA-Z]{3,})",
                 masked,
             )
@@ -1431,7 +1465,9 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
             affirmed.add("complaint")
         if is_interaction_cue:
             affirmed.add("interaction_query")
-        if is_dosage_cue:
+        if is_dosage_cue or re.search(
+            r"\bhow\s+(?:do|should|can|am)\s+i\s+(?:supposed\s+to\s+)?(?:take|use|apply|inject)\b", masked
+        ):
             affirmed.add("dosage_info")
         if is_status_cue and not (has_neg and not is_dosage_cue):
             affirmed.add("status")
@@ -2001,6 +2037,120 @@ def resolve_drugs(
     return combined[0], combined
 
 
+_SCHEDULE_HINT_RULES: Tuple[Tuple[str, re.Pattern], ...] = (
+    (
+        "night",
+        re.compile(
+            r"\b(?:at\s+night|night[\s-]?time|before\s+bed|bedtime|every\s+night|"
+            r"nightly|in\s+the\s+evening|at\s+evening|night\s+(?:pill|med(?:ication|icine)?|one|tablet|capsule))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "morning",
+        re.compile(
+            r"\b(?:in\s+the\s+morning|every\s+morning|each\s+morning|"
+            r"morning\s+(?:pill|med(?:ication|icine)?|one|tablet|capsule))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "twice_daily",
+        re.compile(
+            r"\b(?:twice\s+(?:a\s+)?day|two\s+times\s+(?:a\s+)?day|morning\s+and\s+night)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "before_meals",
+        re.compile(
+            r"\b(?:before\s+(?:breakfast|meals?|eating)|on\s+an\s+empty\s+stomach|empty\s+stomach)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "with_food",
+        re.compile(
+            r"\b(?:with\s+(?:food|meals?|dinner|breakfast))\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "as_needed",
+        re.compile(
+            r"\b(?:as\s+needed|when\s+i\s+need\s+it|only\s+when\s+needed)\b",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_INDICATION_FALLBACK_PHRASES: Tuple[str, ...] = (
+    "blood thinner",
+    "blood pressure",
+    "blood sugar",
+    "cholesterol",
+    "water pill",
+    "thyroid",
+    "diabetes",
+    "antidepressant",
+    "anxiety",
+    "steroid",
+    "antibiotic",
+    "infection",
+    "heart rhythm",
+    "pain",
+)
+
+_SPEAKER_MISMATCH_RE = re.compile(
+    r"(?:\b(?:that'?s|this\s+is|it'?s)\s+(?:actually\s+)?(?:not\s+mine[,.\s]+(?:that'?s|it'?s)\s+)?"
+    r"(?:my\s+)?(?:husband'?s|wife'?s|spouse'?s|partner'?s|mom'?s|mother'?s|dad'?s|father'?s|"
+    r"son'?s|daughter'?s|child'?s|brother'?s|sister'?s|someone\s+else'?s)\b"
+    r"|\b(?:belongs?\s+to|prescribed\s+(?:to|for))\s+(?:my\s+)?(?:husband|wife|spouse|partner|"
+    r"mom|mother|dad|father|son|daughter|someone\s+else)\b"
+    r"|\b(?:not\s+my\s+(?:med(?:ication|icine)?|prescription|pill)|wrong\s+person'?s)\b)",
+    re.IGNORECASE,
+)
+
+_EARLY_INQUIRY_QUESTION_RE = re.compile(
+    r"\b(?:can\s+i|could\s+i|am\s+i\s+(?:able|eligible)\s+to|is\s+it\s+possible\s+to|"
+    r"would\s+i\s+be\s+able\s+to|may\s+i)\b.+\b(?:get|pick\s+up|collect|fill|refill)\b.+"
+    r"\b(?:early|earlier|sooner|ahead\s+of\s+time|a\s+(?:few|couple(?:\s+of)?)\s+days?\s+(?:early|earlier|sooner))\b",
+    re.IGNORECASE,
+)
+
+
+def extract_schedule_hint(text: str) -> str:
+    """Extract a zero-PHI dosing schedule clue from caller speech."""
+    if not text:
+        return ""
+    for label, pattern in _SCHEDULE_HINT_RULES:
+        if pattern.search(text):
+            return label
+    return ""
+
+
+def extract_indication_hint(text: str, kg: Optional[PharmacyKG] = None) -> str:
+    """Extract a zero-PHI condition/class clue from caller speech."""
+    if not text:
+        return ""
+    low = text.lower()
+    if kg is not None:
+        for phrase in sorted(kg.layman_index.keys(), key=len, reverse=True):
+            if re.search(rf"\b{re.escape(phrase)}\b", low):
+                return phrase
+    for phrase in _INDICATION_FALLBACK_PHRASES:
+        if re.search(rf"\b{re.escape(phrase)}\b", low):
+            return phrase
+    return ""
+
+
+def detect_speaker_mismatch(text: str) -> bool:
+    """Detect caller statements indicating a medication belongs to someone else."""
+    if not text:
+        return False
+    return bool(_SPEAKER_MISMATCH_RE.search(text))
+
+
 class DeterministicNLUExtractor:
     """Zero-network, < 1 ms hardened deterministic NLU extractor (offline/CI fallback)."""
 
@@ -2021,6 +2171,20 @@ class DeterministicNLUExtractor:
         all_rx_ids = extract_all_rx_ids(cleaned, patient_rx_ids=patient_rx_ids)
         rx_id = all_rx_ids[0] if all_rx_ids else None
         intent, preemption_flags = detect_intent_with_flags(cleaned)
+        # Question-framed early-pickup timing queries must route to read-only eligibility_info,
+        # while declarative requests ("wanted to pick up ... early") remain refill -> Pro-DUR.
+        raw_text_str = raw_transcript or ""
+        if (
+            intent in ("unknown", "refill")
+            and not preemption_flags
+            and (
+                _EARLY_INQUIRY_QUESTION_RE.search(cleaned)
+                or _EARLY_INQUIRY_QUESTION_RE.search(raw_text_str)
+            )
+        ):
+            intent = "early_inquiry"
+        elif intent == "unknown" and re.search(r"\b(?:pick up|collect)\b.+\bearly\b", cleaned, re.I):
+            intent = "early_inquiry"
         if intent == "unknown" and prior_intent in VALID_INTENTS:
             intent = prior_intent
 
@@ -2041,6 +2205,10 @@ class DeterministicNLUExtractor:
 
         if self.kg is not None:
             drug_mentions = scan_drug_mentions(cleaned, self.kg, patient_rx_drugs=patient_rx_drugs)
+            # An explicit ID is already accounted for. Do not count its token as an OOV drug.
+            id_tokens = {_id_token(code) for code in all_rx_ids}
+            drug_mentions = [m for m in drug_mentions if not (
+                m.kind == "oov_candidate" and _id_token(m.surface) in id_tokens)]
             all_drugs: List[str] = []
             seen_d: Set[str] = set()
             for dm in drug_mentions:
@@ -2086,6 +2254,9 @@ class DeterministicNLUExtractor:
                         break
 
         reported_reaction = has_spoken_reaction_disclosure(raw_transcript or "") or has_spoken_reaction_disclosure(cleaned)
+        schedule_hint = extract_schedule_hint(cleaned) or extract_schedule_hint(raw_text_str)
+        indication_hint = layman_phrase or extract_indication_hint(cleaned, kg=self.kg)
+        speaker_mismatch = detect_speaker_mismatch(raw_text_str) or detect_speaker_mismatch(cleaned)
         escalation = "none"
         if intent == "emergency":
             escalation = "emergency_911"
@@ -2095,6 +2266,7 @@ class DeterministicNLUExtractor:
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return NLUFrame(
             cleaned_text=cleaned,
+            original=raw_transcript,
             intent=intent,
             emergency_signal=(intent == "emergency"),
             handoff_requested=(intent == "handoff"),
@@ -2115,6 +2287,10 @@ class DeterministicNLUExtractor:
             has_invalid_quantity=has_invalid_qty,
             preemption_flags=preemption_flags,
             reported_allergy_or_reaction=reported_reaction,
+            inquiry_only=(intent == "early_inquiry"),
+            schedule_hint=schedule_hint,
+            indication_hint=indication_hint,
+            speaker_mismatch=speaker_mismatch,
         )
 
 
@@ -2483,6 +2659,30 @@ class NeuralNLUExtractor:
         if not isinstance(parsed, dict):
             return None
 
+        if "items" in parsed:
+            if not isinstance(parsed.get("request_words", ""), str):
+                return None
+            from .semantic import unpack
+            parsed = unpack(parsed)
+
+        if "names" in parsed:
+            strength = parsed["strength"].strip().lower()
+            match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([a-z%]+)",strength)
+            esc = parsed["escalation"]
+            return NLUFrame("", parsed["intent"], source=provider, latency_ms=latency_ms,
+                rx_id=next(iter(parsed["rx"]),None), all_rx_ids=parsed["rx"],
+                target_drugs=parsed["names"], negated_drugs=parsed["negated"],
+                co_drugs_asked=parsed["other"], form_role=parsed["form"],
+                clinical_escalation=esc, emergency_signal=esc.startswith("emergency"),
+                handoff_requested=esc=="pharmacist_handoff" or parsed["intent"]=="handoff",
+                request_words=parsed.get("request_words", ""),
+                product_count=len(parsed["names"]),
+                uncertain=parsed["uncertain"] or bool(strength and not match),
+                requested_strength=StrengthSpec(float(match[1]),match[2]) if match else None,
+                schedule_hint=parsed.get("schedule_hint", ""),
+                indication_hint=parsed.get("indication_hint", ""),
+                speaker_mismatch=bool(parsed.get("speaker_mismatch", False)))
+
         # Strict type & finiteness checks (C4)
         raw_em = parsed.get("emergency_signal", False)
         em_sig = raw_em if isinstance(raw_em, bool) else False
@@ -2693,10 +2893,11 @@ class NeuralNLUExtractor:
                 "Authorization": f"Bearer {self.gemini_api_key}",
                 "Content-Type": "application/json",
             }
+            from .semantic import PROMPT, schema
             gemini_payload = {
                 "model": self.gemini_model,
                 "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {"role": "system", "content": PROMPT},
                     {"role": "user", "content": user_content},
                 ],
                 "temperature": 0.0,
@@ -2705,9 +2906,9 @@ class NeuralNLUExtractor:
                 "response_format": {
                     "type": "json_schema",
                     "json_schema": {
-                        "name": "rxvoice_nlu_frame",
+                        "name": "request",
                         "strict": True,
-                        "schema": NLU_JSON_SCHEMA,
+                        "schema": schema(VALID_INTENTS,VALID_ESCALATION_ROUTES),
                     },
                 },
             }
@@ -2902,7 +3103,7 @@ def post_validate_nlu_frame(
 
     # 2. Strict enum, bool & finiteness guards
     neural_intent = frame.intent.strip().lower() if isinstance(frame.intent, str) else "unknown"
-    if neural_intent not in VALID_INTENTS:
+    if neural_intent not in VALID_INTENTS | {"early_inquiry","past"}:
         neural_intent = "unknown"
 
     raw_conf = frame.confidence
@@ -2985,15 +3186,49 @@ def post_validate_nlu_frame(
     neg_canons = {_canon_for_dedup(d) for d in final_negated}
 
     merged_targets = list(dict.fromkeys(neural_targets + det.target_drugs))
-    final_targets = [d for d in merged_targets if _canon_for_dedup(d) not in neg_canons]
+    final_targets = []
+    id_tokens = {_id_token(code) for code in det.all_rx_ids}
+    seen = set(neg_canons)
+    for term in merged_targets:
+        if _id_token(term) in id_tokens:
+            continue
+        canonical = _canon_for_dedup(term)
+        if canonical not in seen:
+            final_targets.append(term)
+            seen.add(canonical)
+    from .knowledge_graph import _DOSAGE_FORM_TOKENS
+    form_terms = set(_DOSAGE_FORM_TOKENS) | {"liquid"}
+    role = frame.form_role
+    # Preserve an unnamed product as a question; never delete a possible second request.
+    words = set(_build_transcript_tokens(cleaned_text))
+    if any(t in form_terms for t in neural_targets) or any(
+            m.kind == "oov_candidate" and m.surface.lower() in form_terms
+            for m in det.drug_mentions):
+        role = "unresolved"
+    if role=="change" and not words.intersection(form_terms) and det.requested_strength and (
+            frame.requested_strength and frame.requested_strength.value==det.requested_strength.value
+            and _UNIT_ALIASES.get(frame.requested_strength.unit)==det.requested_strength.unit
+            and _EDIT_MARKER_RE.search(raw_transcript)):
+        role="none"
+    if role=="modifier" and not neural_targets:
+        role="unresolved"
+
 
     merged_co = list(dict.fromkeys(neural_co + det.co_drugs_asked))
     final_co = [d for d in merged_co if _canon_for_dedup(d) not in neg_canons]
 
     # 6. Monotonic Intent Reconciler (C4)
     intent = neural_intent
-    if intent == "refill":
-        if det.intent in _CONFLICTING_DETERMINISTIC_INTENTS:
+    if intent=="refill" and frame.uncertain and det.intent=="dosage_info":
+        intent="unknown"
+    elif intent == "refill":
+        if det.intent == "cancel" and neural_targets and neural_negated and (
+                {_canon_for_dedup(t) for t in neural_targets}.isdisjoint(
+                    {_canon_for_dedup(t) for t in neural_negated})):
+            # No inferred authorization when clause scope is disputed.
+            intent = "unknown"
+            role = "conflict"
+        elif det.intent in _CONFLICTING_DETERMINISTIC_INTENTS:
             intent = det.intent
         elif det.preemption_flags or confidence < 0.70:
             intent = "unknown"
@@ -3005,6 +3240,23 @@ def post_validate_nlu_frame(
             intent = det.intent
         elif prior_intent in VALID_INTENTS:
             intent = prior_intent
+
+    # Ground zero-PHI contextual reference hints against raw/cleaned transcript
+    from .semantic import VALID_SCHEDULE_HINTS
+    raw_sched = frame.schedule_hint.strip().lower() if isinstance(frame.schedule_hint, str) else ""
+    final_schedule_hint = det.schedule_hint or (raw_sched if raw_sched in VALID_SCHEDULE_HINTS else "")
+    raw_ind = frame.indication_hint.strip().lower() if isinstance(frame.indication_hint, str) else ""
+    grounded_ind = ""
+    if raw_ind and (
+        re.search(rf"\b{re.escape(raw_ind)}\b", cleaned_text.lower())
+        or re.search(rf"\b{re.escape(raw_ind)}\b", (raw_transcript or "").lower())
+    ):
+        grounded_ind = raw_ind
+    final_indication_hint = grounded_ind or det.indication_hint or (layman or "")
+    final_speaker_mismatch = (
+        (isinstance(frame.speaker_mismatch, bool) and frame.speaker_mismatch)
+        or det.speaker_mismatch
+    )
 
     return NLUFrame(
         cleaned_text=cleaned_text,
@@ -3028,6 +3280,16 @@ def post_validate_nlu_frame(
         has_invalid_quantity=det.has_invalid_quantity,
         preemption_flags=det.preemption_flags,
         reported_allergy_or_reaction=det.reported_allergy_or_reaction,
+        request_words=frame.request_words,
+        original=raw_transcript, form_role=role, product_count=frame.product_count,
+        inquiry_only=det.intent=="early_inquiry" or neural_intent=="early_inquiry",
+        uncertain=(frame.uncertain or len(frame.all_rx_ids) > 1 or
+                   (intent == "unknown" and validated_strength is not None and
+                    bool(neural_targets) and kg is not None and
+                    not any(kg.canonicalize(t) for t in neural_targets))),
+        schedule_hint=final_schedule_hint,
+        indication_hint=final_indication_hint,
+        speaker_mismatch=final_speaker_mismatch,
     )
 
 
@@ -3076,12 +3338,15 @@ class HybridNLUExtractor:
                     prior_intent=prior_intent,
                 )
 
-        return self.deterministic.extract(
+        fallback = self.deterministic.extract(
             raw_transcript,
             prior_intent=prior_intent,
             patient_rx_ids=patient_rx_ids,
             patient_rx_drugs=patient_rx_drugs,
         )
+        if self.neural is not None and getattr(self.neural, "gemini_api_key", None):
+            fallback.request_words = ""
+        return fallback
 
 
 __all__ = [

@@ -840,6 +840,20 @@ class PharmacyMemoryStore:
             }
         return None
 
+    @staticmethod
+    def _review_pending(conn, patient_id, rx_id):
+        return conn.execute(
+            "SELECT 1 FROM refill_requests WHERE patient_id=? AND rx_id=? "
+            "AND state IN ('pending', 'accepted', 'uncertain')", (patient_id, rx_id)
+        ).fetchone() is not None
+
+    def review_pending(self, patient_id, rx_id):
+        conn = self._connect(ensure_schema=False)
+        try:
+            return self._review_pending(conn, patient_id, rx_id)
+        finally:
+            conn.close()
+
     def commit_refill(
         self,
         patient_id: str,
@@ -901,6 +915,11 @@ class PharmacyMemoryStore:
                 in_tx = False
                 return err
 
+            # The pending and direct paths must be mutually exclusive across calls.
+            if self._review_pending(conn, patient_id, rx_id):
+                conn.execute("ROLLBACK;")
+                in_tx = False
+                return {"ok": False, "reason": "pending_review"}
             before_count = before["refills_remaining"]
             cur = conn.execute(
                 """

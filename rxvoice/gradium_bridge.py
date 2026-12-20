@@ -339,6 +339,13 @@ class PlaybackGate:
         with self._lock:
             return self._active
 
+    def begin_playback(self) -> int:
+        """Allocate a new, unacknowledged generation before issuing an offer."""
+        with self._lock:
+            self._generation += 1
+            self._completed_generation = None
+            return self._generation
+
     def interrupt(self, reason: str = "barge_in") -> int:
         if reason not in VALID_INTERRUPT_REASONS:
             raise ValueError(f"Unsupported interrupt reason: {reason!r}")
@@ -411,6 +418,7 @@ class SynthesisResult:
     stt_cache_hit: bool
     pass1_passed: Optional[bool]
     retry_count: int
+    session_id: Optional[str]
 
     def __init__(
         self,
@@ -429,6 +437,7 @@ class SynthesisResult:
         stt_cache_hit: bool = False,
         pass1_passed: Optional[bool] = None,
         retry_count: int = 0,
+        session_id: Optional[str] = None,
     ) -> None:
         if verification_status is not None:
             if verification_status not in VALID_VERIFICATION_STATUSES:
@@ -452,6 +461,7 @@ class SynthesisResult:
         self.stt_cache_hit = bool(stt_cache_hit)
         self.pass1_passed = pass1_passed
         self.retry_count = int(retry_count)
+        self.session_id = session_id
 
     @property
     def layer4_passed(self) -> bool:
@@ -2203,7 +2213,13 @@ class GradiumBridge:
         data_boundary: str = "public_cloud",
         kg: Optional[PharmacyKG] = None,
         budget: Optional[Any] = None,
+        io_timeout: float = 25.0,
+        pronunciation_id: Optional[str] = None,
     ):
+        if not math.isfinite(io_timeout) or io_timeout <= 0:
+            raise ValueError("io_timeout must be finite and positive")
+        self.io_timeout = io_timeout
+        self._http_slots = threading.BoundedSemaphore(2)
         if type(enable_disk_cache) is not bool:
             raise TypeError("enable_disk_cache must be a bool")
         if type(allow_audio_export) is not bool:
@@ -2217,11 +2233,16 @@ class GradiumBridge:
         self.enable_disk_cache = enable_disk_cache
         self.allow_audio_export = allow_audio_export
         self.budget = budget
+        self.pronunciation_id: Optional[str] = (
+            pronunciation_id.strip() if isinstance(pronunciation_id, str) and pronunciation_id.strip() else None
+        )
 
         self._voice_lock = threading.Lock()
         self._voice_catalog: Optional[Tuple[dict, ...]] = None
         self._voice_cache: Dict[str, dict] = {}
         self.last_session_id: Optional[str] = None
+        self.last_stt_session_id: Optional[str] = None
+        self.session_log: List[Dict[str, Any]] = []
         self.last_tts_cache_hit: bool = False
         self.last_stt_cache_hit: bool = False
 
@@ -2290,6 +2311,27 @@ class GradiumBridge:
             raise RuntimeError("Gradium api_key is required (use GradiumBridge.from_env() for env opt-in).")
         return {"x-api-key": self.api_key}
 
+    def _http(self, request, *args, **kwargs):
+        """Bound caller wait even during DNS or slow trickle. Late results stay private."""
+        if not self._http_slots.acquire(blocking=False):
+            raise TimeoutError("Voice requests still in flight")
+        future = concurrent.futures.Future()
+
+        def send():
+            try:
+                future.set_result(request(*args, **kwargs))
+            except Exception as exc:
+                future.set_exception(exc)
+            finally:
+                self._http_slots.release()
+
+        try:
+            threading.Thread(target=send, daemon=True).start()
+        except Exception:
+            self._http_slots.release()
+            raise
+        return future.result(timeout=self.io_timeout)
+
     def pick_voice(self, language: Optional[str] = None, index: int = 0) -> dict:
         lang = language or self.language
         cache_key = f"{lang}:{index}"
@@ -2300,11 +2342,11 @@ class GradiumBridge:
 
         if catalog is None:
             self._reserve_budget(catalog_calls=1)
-            resp = requests.get(
+            resp = self._http(requests.get,
                 f"{API_BASE}/voices/",
                 headers=self._headers(),
                 params={"include_catalog": "true"},
-                timeout=30,
+                timeout=self.io_timeout,
             )
             resp.raise_for_status()
             fetched = tuple(resp.json())
@@ -2321,8 +2363,281 @@ class GradiumBridge:
             self._voice_cache[cache_key] = chosen
         return chosen
 
-    def _tts_cache_key(self, mode: str, vid: str, padding_bonus: float, text: str) -> str:
-        raw = f"{mode}|{DEFAULT_MODEL_NAME}|{self.language}|{vid}|{padding_bonus}|{DEFAULT_OUTPUT_FORMAT}|{text}"
+    @staticmethod
+    def _extract_session_header(headers: Optional[Mapping[str, Any]]) -> Optional[str]:
+        if not headers:
+            return None
+        for key in ("X-Gradium-Session-Id", "x-gradium-session-id"):
+            val = headers.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for k, v in headers.items():
+            if isinstance(k, str) and k.lower() == "x-gradium-session-id" and isinstance(v, str) and v.strip():
+                return v.strip()
+        return None
+
+    def _record_session_event(
+        self,
+        op: str,
+        session_id: Optional[str],
+        *,
+        voice_id: Optional[str] = None,
+        pronunciation_id: Optional[str] = None,
+        latency_ms: float = 0.0,
+        ttfa_ms: float = 0.0,
+    ) -> None:
+        if session_id:
+            self.last_session_id = session_id
+            if op == "stt":
+                self.last_stt_session_id = session_id
+        self.session_log.append(
+            {
+                "op": op,
+                "session_id": session_id,
+                "voice_id": voice_id,
+                "pronunciation_id": pronunciation_id,
+                "latency_ms": round(float(latency_ms), 2),
+                "ttfa_ms": round(float(ttfa_ms), 2),
+                "ts": datetime.utcnow().isoformat() + "Z",
+            }
+        )
+        if len(self.session_log) > 200:
+            self.session_log = self.session_log[-200:]
+
+    @staticmethod
+    def format_finding(
+        *,
+        sent: str,
+        expected: str,
+        observed: str,
+        session_id: Optional[str] = None,
+        category: str = "pronunciation",
+        notes: str = "",
+    ) -> Dict[str, Any]:
+        """Format a structured finding record with X-Gradium-Session-Id for submission."""
+        return {
+            "category": category,
+            "sent": sent,
+            "session_id": session_id or "",
+            "expected": expected,
+            "observed": observed,
+            "notes": notes,
+        }
+
+    def build_clinical_pronunciation_rules(
+        self,
+        drugs: Optional[Sequence[str]] = None,
+        *,
+        include_lasa_only: bool = False,
+    ) -> List[Dict[str, str]]:
+        """Build Gradium pronunciation dictionary rules from PharmacyKG phonetics (0 API credits)."""
+        rules: List[Dict[str, str]] = []
+        seen: Set[str] = set()
+        target_set: Optional[Set[str]] = (
+            {str(d).strip().lower() for d in drugs if str(d).strip()} if drugs is not None else None
+        )
+        lexicon = self.kg.get_phonetic_lexicon() if self.kg is not None else self.normalizer.phonetic_lexicon
+        for drug_key, phonetic in sorted(lexicon.items()):
+            key_low = drug_key.lower()
+            if target_set is not None and key_low not in target_set:
+                continue
+            if include_lasa_only and self.kg is not None and not self.kg.get_lasa_neighbors(drug_key):
+                continue
+            if phonetic and phonetic.strip() and key_low not in seen:
+                seen.add(key_low)
+                rules.append({"original": drug_key, "rewrite": phonetic.strip()})
+        return rules
+
+    def create_pronunciation_dictionary(
+        self,
+        name: str,
+        rules: Sequence[Mapping[str, str]],
+        *,
+        language: Optional[str] = None,
+        set_default: bool = False,
+    ) -> dict:
+        """Create a Gradium Pronunciation Dictionary via REST and optionally set as default."""
+        clean_name = (name or "").strip()
+        if not clean_name:
+            raise ValueError("Pronunciation dictionary name must be non-empty")
+        clean_rules: List[Dict[str, str]] = []
+        for rule in rules:
+            orig = str(rule.get("original", "")).strip()
+            rw = str(rule.get("rewrite") or rule.get("replacement") or "").strip()
+            if not orig or not rw:
+                raise ValueError("Each pronunciation rule must include non-empty 'original' and 'rewrite'")
+            clean_rules.append({"original": orig, "rewrite": rw})
+        if not clean_rules:
+            raise ValueError("At least one pronunciation rule is required")
+
+        self._reserve_budget(catalog_calls=1)
+        t0 = time.perf_counter()
+        resp = self._http(
+            requests.post,
+            f"{API_BASE}/pronunciations/",
+            headers=self._headers(),
+            json={
+                "name": clean_name,
+                "language": (language or self.language).strip(),
+                "rules": clean_rules,
+            },
+            timeout=self.io_timeout,
+        )
+        resp.raise_for_status()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        session_id = self._extract_session_header(getattr(resp, "headers", None))
+        data = resp.json()
+        pid = data.get("pronunciation_id") or data.get("uid") or data.get("id")
+        if set_default and isinstance(pid, str) and pid.strip():
+            self.pronunciation_id = pid.strip()
+        self._record_session_event(
+            "pronunciation_create",
+            session_id,
+            pronunciation_id=pid if isinstance(pid, str) else None,
+            latency_ms=elapsed_ms,
+        )
+        return data
+
+    def list_pronunciation_dictionaries(self) -> List[dict]:
+        """List available Gradium Pronunciation Dictionaries via REST."""
+        self._reserve_budget(catalog_calls=1)
+        t0 = time.perf_counter()
+        resp = self._http(
+            requests.get,
+            f"{API_BASE}/pronunciations/",
+            headers=self._headers(),
+            timeout=self.io_timeout,
+        )
+        resp.raise_for_status()
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        session_id = self._extract_session_header(getattr(resp, "headers", None))
+        self._record_session_event("pronunciation_list", session_id, latency_ms=elapsed_ms)
+        body = resp.json()
+        return list(body) if isinstance(body, list) else list(body.get("items", []))
+
+    def design_voice_candidates(
+        self,
+        prompt: str,
+        *,
+        language: Optional[str] = None,
+        n_samples: int = 3,
+        wait: bool = True,
+        timeout: float = 120.0,
+    ) -> dict:
+        """Generate draft voice embeddings via Gradium Voice Design (GradiumClient.voice_generate)."""
+        clean_prompt = (prompt or "").strip()
+        if not clean_prompt:
+            raise ValueError("Voice design prompt must be non-empty")
+        if not (1 <= int(n_samples) <= 5):
+            raise ValueError("n_samples must be between 1 and 5")
+        if not self.api_key:
+            raise RuntimeError("Gradium api_key is required (use GradiumBridge.from_env() for env opt-in).")
+
+        self._reserve_budget(catalog_calls=1)
+        lang = language or self.language
+
+        async def _run() -> dict:
+            import gradium
+
+            client = gradium.client.GradiumClient(api_key=self.api_key)
+            return await client.voice_generate(
+                clean_prompt,
+                language=lang,
+                n_samples=int(n_samples),
+                wait=wait,
+                timeout=timeout,
+            )
+
+        t0 = time.perf_counter()
+        result = _run_async_sync(_run)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        sid = result.get("session_id") or result.get("request_id") if isinstance(result, dict) else None
+        self._record_session_event("voice_design_generate", sid, latency_ms=elapsed_ms)
+        return result
+
+    def preview_voice_embedding(self, embedding_id: str, text: str) -> bytes:
+        """Preview a draft voice embedding (vox_emb_...) as WAV bytes."""
+        emb = (embedding_id or "").strip()
+        clean_text = (text or "").strip()
+        if not emb:
+            raise ValueError("embedding_id must be non-empty")
+        if not clean_text:
+            raise ValueError("Preview text must be non-empty")
+        if not self.api_key:
+            raise RuntimeError("Gradium api_key is required (use GradiumBridge.from_env() for env opt-in).")
+
+        self._reserve_budget(tts_calls=1, tts_chars=len(clean_text))
+
+        async def _run() -> Tuple[bytes, Optional[str]]:
+            import gradium
+
+            client = gradium.client.GradiumClient(api_key=self.api_key)
+            preview = await client.voice_tts(emb, clean_text)
+            raw = getattr(preview, "raw_data", preview)
+            raw_sid = getattr(preview, "session_id", None)
+            raw_rid = getattr(preview, "request_id", None)
+            sid = (
+                raw_sid.strip()
+                if isinstance(raw_sid, str) and raw_sid.strip()
+                else (raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None)
+            )
+            return bytes(raw), sid
+
+        t0 = time.perf_counter()
+        raw_bytes, sid = _run_async_sync(_run)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self._record_session_event("voice_design_preview", sid, voice_id=emb, latency_ms=elapsed_ms)
+        return _patch_wav_header(raw_bytes) if raw_bytes[:4] == b"RIFF" else raw_bytes
+
+    def create_voice_from_embedding(
+        self,
+        embedding_id: str,
+        name: str,
+        *,
+        description: Optional[str] = None,
+    ) -> dict:
+        """Promote a draft voice embedding to a permanent Gradium voice UID."""
+        emb = (embedding_id or "").strip()
+        clean_name = (name or "").strip()
+        if not emb or not clean_name:
+            raise ValueError("embedding_id and name must be non-empty")
+        if not self.api_key:
+            raise RuntimeError("Gradium api_key is required (use GradiumBridge.from_env() for env opt-in).")
+
+        self._reserve_budget(catalog_calls=1)
+
+        async def _run() -> dict:
+            import gradium
+
+            client = gradium.client.GradiumClient(api_key=self.api_key)
+            return await client.voice_from_embedding(emb, name=clean_name, description=description)
+
+        t0 = time.perf_counter()
+        voice_meta = _run_async_sync(_run)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        with self._voice_lock:
+            self._voice_catalog = None
+            self._voice_cache.clear()
+        uid = voice_meta.get("uid") if isinstance(voice_meta, dict) else None
+        sid = voice_meta.get("session_id") or voice_meta.get("request_id") if isinstance(voice_meta, dict) else None
+        self._record_session_event("voice_design_promote", sid, voice_id=uid, latency_ms=elapsed_ms)
+        return voice_meta
+
+    def _tts_cache_key(
+        self,
+        mode: str,
+        vid: str,
+        padding_bonus: float,
+        text: str,
+        pronunciation_id: Optional[str] = None,
+    ) -> str:
+        if pronunciation_id:
+            raw = (
+                f"{mode}|{DEFAULT_MODEL_NAME}|{self.language}|{vid}|{pronunciation_id}|"
+                f"{padding_bonus}|{DEFAULT_OUTPUT_FORMAT}|{text}"
+            )
+        else:
+            raw = f"{mode}|{DEFAULT_MODEL_NAME}|{self.language}|{vid}|{padding_bonus}|{DEFAULT_OUTPUT_FORMAT}|{text}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
 
     def _stt_cache_key(
@@ -2338,11 +2653,18 @@ class GradiumBridge:
         )
         return hashlib.sha256(wav_bytes + sig.encode("utf-8")).hexdigest()[:32]
 
-    def tts_wav(self, text: str, voice_id: Optional[str] = None, padding_bonus: float = 0.0) -> Tuple[bytes, float]:
+    def tts_wav(
+        self,
+        text: str,
+        voice_id: Optional[str] = None,
+        padding_bonus: float = 0.0,
+        pronunciation_id: Optional[str] = None,
+    ) -> Tuple[bytes, float]:
         vid = voice_id or self.pick_voice()["uid"]
+        eff_pid = pronunciation_id if pronunciation_id is not None else self.pronunciation_id
         cache_path: Optional[Path] = None
         if self.enable_disk_cache:
-            cache_key = self._tts_cache_key("tts", vid, padding_bonus, text)
+            cache_key = self._tts_cache_key("tts", vid, padding_bonus, text, pronunciation_id=eff_pid)
             cache_path = self.cache_dir / f"tts_{cache_key}.wav"
             if cache_path.exists():
                 self.last_tts_cache_hit = True
@@ -2357,25 +2679,39 @@ class GradiumBridge:
             "output_format": DEFAULT_OUTPUT_FORMAT,
             "only_audio": True,
         }
+        if eff_pid:
+            payload["pronunciation_id"] = eff_pid
         if padding_bonus:
             payload["json_config"] = {"padding_bonus": padding_bonus}
 
         t0 = time.perf_counter()
-        resp = requests.post(
+        resp = self._http(requests.post,
             f"{API_BASE}/post/speech/tts",
             headers=self._headers(),
             json=payload,
-            timeout=120,
+            timeout=self.io_timeout,
         )
         resp.raise_for_status()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.last_session_id = resp.headers.get("X-Gradium-Session-Id")
+        session_id = self._extract_session_header(getattr(resp, "headers", None))
+        self.last_session_id = session_id
+        self._record_session_event(
+            "tts_rest",
+            session_id,
+            voice_id=vid,
+            pronunciation_id=eff_pid,
+            latency_ms=elapsed_ms,
+        )
         wav_bytes = _patch_wav_header(resp.content)
         if cache_path is not None:
             _atomic_write_bytes(cache_path, wav_bytes)
         return wav_bytes, elapsed_ms
 
-    async def _stt_async(
+    async def _stt_async(self, wav_bytes: bytes, **options) -> str:
+        async with asyncio.timeout(self.io_timeout):
+            return await self._recognize(wav_bytes, **options)
+
+    async def _recognize(
         self,
         wav_bytes: bytes,
         keyword_boost_id: Optional[str] = None,
@@ -2406,7 +2742,13 @@ class GradiumBridge:
         if keyword_boost_id:
             stt_kwargs["keyword_boost_id"] = keyword_boost_id
 
+        stt_session_id: Optional[str] = None
+        t_stt = time.perf_counter()
         async with client.stt_realtime(**stt_kwargs) as stt:
+            raw_sid = getattr(stt, "request_id", None) or getattr(stt, "session_id", None)
+            if isinstance(raw_sid, str) and raw_sid.strip():
+                stt_session_id = raw_sid.strip()
+
             async def sender():
                 for i in range(0, len(pcm_data), chunk_size):
                     await stt.send_audio(pcm_data[i : i + chunk_size])
@@ -2414,16 +2756,28 @@ class GradiumBridge:
                 await stt.send_eos()
 
             async def receiver():
+                nonlocal stt_session_id
                 async for msg in stt:
-                    if msg.get("type") == "text":
+                    msg_type = msg.get("type")
+                    if msg_type == "ready" and not stt_session_id:
+                        rid = msg.get("request_id") or msg.get("session_id")
+                        if isinstance(rid, str) and rid.strip():
+                            stt_session_id = rid.strip()
+                    elif msg_type == "text":
                         txt = msg.get("text", "").strip()
                         if txt:
                             transcript_parts.append(txt)
-                    elif msg.get("type") == "end_of_stream":
+                    elif msg_type == "end_of_stream":
                         return
 
             await asyncio.gather(sender(), receiver())
 
+        if stt_session_id:
+            self._record_session_event(
+                "stt",
+                stt_session_id,
+                latency_ms=(time.perf_counter() - t_stt) * 1000.0,
+            )
         return " ".join(transcript_parts).strip()
 
     async def stt_wav_async(
@@ -2498,12 +2852,10 @@ class GradiumBridge:
         generation: Optional[int] = None,
         call_id: Optional[str] = None,
         incarnation_id: Optional[str] = None,
+        pronunciation_id: Optional[str] = None,
     ) -> AsyncIterator[bytes]:
         """True incremental live TTS chunk generator with PlaybackGate preemption (H8, M6)."""
         import gradium
-
-        vid = voice_id or self.pick_voice()["uid"]
-        self._reserve_budget(tts_calls=1, tts_chars=len(text))
 
         gate_cid = call_id or (playback_gate.call_id if playback_gate is not None else "")
         gate_inc = incarnation_id or (playback_gate.incarnation_id if playback_gate is not None else "")
@@ -2513,32 +2865,83 @@ class GradiumBridge:
             else (playback_gate.generation if playback_gate is not None else 0)
         )
 
+        def current():
+            return playback_gate is None or playback_gate.accept_frame(gate_cid, gate_inc, gate_gen)
+
+        async def receive(operation):
+            # Wait for network progress without tying cancellation to the next frame.
+            async with asyncio.timeout(self.io_timeout):
+                if playback_gate is None:
+                    return await operation
+                pending = asyncio.ensure_future(operation)
+                try:
+                    while not pending.done():
+                        if not current():
+                            return None
+                        await asyncio.wait((pending,), timeout=.03)
+                    return pending.result()
+                finally:
+                    if not pending.done():
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+
+        if not current():
+            return
+        if not voice_id:
+            voice = await receive(asyncio.to_thread(self.pick_voice))
+            if not current() or voice is None:
+                return
+            voice_id = voice["uid"]
+        self._reserve_budget(tts_calls=1, tts_chars=len(text))
+        vid = voice_id
+        eff_pid = pronunciation_id if pronunciation_id is not None else self.pronunciation_id
         client = gradium.client.GradiumClient(api_key=self.api_key)
         setup: gradium.TTSSetup = {
             "model_name": DEFAULT_MODEL_NAME,
             "voice_id": vid,
             "output_format": DEFAULT_OUTPUT_FORMAT,
         }
+        if eff_pid:
+            setup["pronunciation_id"] = eff_pid
         if padding_bonus:
             setup["json_config"] = {"padding_bonus": padding_bonus}
 
-        stream = await client.tts_stream(setup, text)
-        interrupted = False
+        t_stream = time.perf_counter()
+        stream = await receive(client.tts_stream(setup, text))
+        if stream is None:
+            return
+        stream_sid = getattr(stream, "request_id", None) or getattr(stream, "session_id", None)
+        if not isinstance(stream_sid, str) or not stream_sid.strip():
+            stream_sid = None
+        else:
+            stream_sid = stream_sid.strip()
+            self.last_session_id = stream_sid
+        chunks = aiter(stream.iter_bytes())
         try:
-            async for chunk in stream.iter_bytes():
-                if playback_gate is not None and not playback_gate.accept_frame(
-                    gate_cid, gate_inc, gate_gen, chunk
-                ):
-                    interrupted = True
+            while current():
+                chunk = await receive(anext(chunks, None))
+                if chunk is None or not current():
                     break
                 yield chunk
         finally:
-            aclose = getattr(stream, "aclose", None)
-            if callable(aclose):
-                await aclose()
-
-        if not interrupted and playback_gate is not None:
-            playback_gate.mark_completed(gate_cid, gate_inc, gate_gen)
+            if stream_sid:
+                self._record_session_event(
+                    "tts_stream",
+                    stream_sid,
+                    voice_id=vid,
+                    pronunciation_id=eff_pid,
+                    latency_ms=(time.perf_counter() - t_stream) * 1000.0,
+                )
+            # Gradium 0.6.5 exposes iter_bytes but holds its WebSocket generator
+            # on _stream. Close both on a break between frames.
+            transport = stream if callable(getattr(stream, "aclose", None)) else getattr(stream, "_stream", None)
+            for resource in (chunks, transport):
+                close = getattr(resource, "aclose", None)
+                if callable(close):
+                    async with asyncio.timeout(self.io_timeout):
+                        await close()
+        # Only the playback consumer can acknowledge a verified, drained response.
+        # Exhausting a network iterator does not establish that it was heard.
 
     async def _tts_stream_async(
         self,
@@ -2547,22 +2950,40 @@ class GradiumBridge:
         padding_bonus: float = 0.0,
         playback_gate: Optional[PlaybackGate] = None,
         generation: Optional[int] = None,
+        pronunciation_id: Optional[str] = None,
     ) -> Tuple[bytes, float, float]:
         t0 = time.perf_counter()
         ttfa_ms: Optional[float] = None
-        chunks: List[bytes] = []
-        async for chunk in self.iter_tts_stream_async(
-            text,
+        if playback_gate is not None and generation is None:
+            generation = playback_gate.generation
+        data = bytearray()
+        stream_kwargs: Dict[str, Any] = dict(
             voice_id=voice_id,
             padding_bonus=padding_bonus,
             playback_gate=playback_gate,
             generation=generation,
+        )
+        if pronunciation_id is not None:
+            stream_kwargs["pronunciation_id"] = pronunciation_id
+        async for chunk in self.iter_tts_stream_async(text, **stream_kwargs):
+            data.extend(chunk)
+            if ttfa_ms is None and len(data) >= 44:
+                # A header or half a sample cannot be played. wave handles padded
+                # metadata chunks and interleaved channels across packet boundaries.
+                try:
+                    with wave.open(io.BytesIO(data), "rb") as wav:
+                        if len(wav.readframes(1)) == wav.getnchannels() * wav.getsampwidth():
+                            ttfa_ms = (time.perf_counter() - t0) * 1000.0
+                except (EOFError, wave.Error):
+                    pass
+        if playback_gate is not None and not playback_gate.accept_frame(
+            playback_gate.call_id, playback_gate.incarnation_id, generation
         ):
-            if ttfa_ms is None:
-                ttfa_ms = (time.perf_counter() - t0) * 1000.0
-            chunks.append(chunk)
+            raise InterruptedError("Playback interrupted before synthesis completed")
+        if ttfa_ms is None:
+            raise ValueError("Voice stream ended without a complete WAV frame")
         total_ms = (time.perf_counter() - t0) * 1000.0
-        return _patch_wav_header(b"".join(chunks)), (ttfa_ms or total_ms), total_ms
+        return _patch_wav_header(bytes(data)), ttfa_ms, total_ms
 
     async def tts_stream_wav_async(
         self,
@@ -2571,12 +2992,16 @@ class GradiumBridge:
         padding_bonus: float = 0.0,
         playback_gate: Optional[PlaybackGate] = None,
         generation: Optional[int] = None,
+        pronunciation_id: Optional[str] = None,
     ) -> Tuple[bytes, float, float]:
         """Native async streaming TTS entrypoint (M6)."""
-        vid = voice_id or self.pick_voice()["uid"]
+        if playback_gate is not None and generation is None:
+            generation = playback_gate.generation
+        vid = voice_id or (await asyncio.to_thread(self.pick_voice))["uid"]
+        eff_pid = pronunciation_id if pronunciation_id is not None else self.pronunciation_id
         cache_path: Optional[Path] = None
         if self.enable_disk_cache and playback_gate is None:
-            cache_key = self._tts_cache_key("stream", vid, padding_bonus, text)
+            cache_key = self._tts_cache_key("stream", vid, padding_bonus, text, pronunciation_id=eff_pid)
             cache_path = self.cache_dir / f"tts_stream_{cache_key}.wav"
             if cache_path.exists():
                 self.last_tts_cache_hit = True
@@ -2584,7 +3009,12 @@ class GradiumBridge:
 
         self.last_tts_cache_hit = False
         wav_bytes, ttfa_ms, total_ms = await self._tts_stream_async(
-            text, vid, padding_bonus=padding_bonus, playback_gate=playback_gate, generation=generation
+            text,
+            vid,
+            padding_bonus=padding_bonus,
+            playback_gate=playback_gate,
+            generation=generation,
+            pronunciation_id=eff_pid,
         )
         if cache_path is not None:
             _atomic_write_bytes(cache_path, wav_bytes)
@@ -2597,12 +3027,16 @@ class GradiumBridge:
         padding_bonus: float = 0.0,
         playback_gate: Optional[PlaybackGate] = None,
         generation: Optional[int] = None,
+        pronunciation_id: Optional[str] = None,
     ) -> Tuple[bytes, float, float]:
         """Stream TTS via WebSocket and return (wav_bytes, ttfa_ms, total_ms)."""
+        if playback_gate is not None and generation is None:
+            generation = playback_gate.generation
         vid = voice_id or self.pick_voice()["uid"]
+        eff_pid = pronunciation_id if pronunciation_id is not None else self.pronunciation_id
         cache_path: Optional[Path] = None
         if self.enable_disk_cache and playback_gate is None:
-            cache_key = self._tts_cache_key("stream", vid, padding_bonus, text)
+            cache_key = self._tts_cache_key("stream", vid, padding_bonus, text, pronunciation_id=eff_pid)
             cache_path = self.cache_dir / f"tts_stream_{cache_key}.wav"
             if cache_path.exists():
                 self.last_tts_cache_hit = True
@@ -2616,6 +3050,7 @@ class GradiumBridge:
                 padding_bonus=padding_bonus,
                 playback_gate=playback_gate,
                 generation=generation,
+                pronunciation_id=eff_pid,
             )
         )
         if cache_path is not None:
@@ -2645,8 +3080,11 @@ class GradiumBridge:
         voice_id: Optional[str] = None,
         padding_bonus: float = 0.0,
         use_streaming: bool = False,
+        pronunciation_id: Optional[str] = None,
     ) -> Tuple[bytes, float, float]:
-        return self._synthesize_once(text, voice_id, padding_bonus, use_streaming)
+        return self._synthesize_once(
+            text, voice_id, padding_bonus, use_streaming, pronunciation_id=pronunciation_id
+        )
 
     def _synthesize_once(
         self,
@@ -2654,10 +3092,12 @@ class GradiumBridge:
         voice_id: Optional[str],
         padding_bonus: float,
         use_streaming: bool,
+        pronunciation_id: Optional[str] = None,
     ) -> Tuple[bytes, float, float]:
+        extra = {"pronunciation_id": pronunciation_id} if pronunciation_id is not None else {}
         if use_streaming:
-            return self.tts_stream_wav(spoken_text, voice_id=voice_id, padding_bonus=padding_bonus)
-        wav_bytes, total_ms = self.tts_wav(spoken_text, voice_id=voice_id, padding_bonus=padding_bonus)
+            return self.tts_stream_wav(spoken_text, voice_id=voice_id, padding_bonus=padding_bonus, **extra)
+        wav_bytes, total_ms = self.tts_wav(spoken_text, voice_id=voice_id, padding_bonus=padding_bonus, **extra)
         return wav_bytes, 0.0, total_ms
 
     def _extract_missing_drugs(
@@ -2712,6 +3152,7 @@ class GradiumBridge:
         verify_mode: str = "sync",
         on_audit_failure: Optional[Callable[[List[str]], None]] = None,
         audit_boost_mode: Literal["none", "formulary"] = "none",
+        pronunciation_id: Optional[str] = None,
     ) -> SynthesisResult:
         """
         Normalize text -> synthesize with Gradium TTS -> verify PCM & Layer 4 readback.
@@ -2733,8 +3174,13 @@ class GradiumBridge:
         spoken = self.normalizer.normalize(raw_text, use_phonetics=False)
         normalize_ms = (time.perf_counter() - norm_t0) * 1000.0
         wav_bytes, ttfa_ms, tts_ms = self._synthesize_once(
-            spoken, voice_id=voice_id, padding_bonus=0.0, use_streaming=use_streaming
+            spoken,
+            voice_id=voice_id,
+            padding_bonus=0.0,
+            use_streaming=use_streaming,
+            pronunciation_id=pronunciation_id,
         )
+        tts_session_id = self.last_session_id
         tts_cache_hit = self.last_tts_cache_hit
         duration_sec = wav_duration_seconds(wav_bytes)
         audio_ok, audio_reason = _check_pcm_integrity(wav_bytes, spoken)
@@ -2761,6 +3207,7 @@ class GradiumBridge:
                     normalize_ms=normalize_ms,
                     verification_status="rejected",
                     tts_cache_hit=tts_cache_hit,
+                    session_id=tts_session_id,
                 )
 
             def _audit_worker() -> None:
@@ -2814,6 +3261,7 @@ class GradiumBridge:
                 normalize_ms=normalize_ms,
                 verification_status="pending",
                 tts_cache_hit=tts_cache_hit,
+                session_id=tts_session_id,
             )
 
         # Synchronous verification ("sync")
@@ -2845,7 +3293,9 @@ class GradiumBridge:
                 voice_id=voice_id,
                 padding_bonus=retry_padding,
                 use_streaming=use_streaming,
+                pronunciation_id=pronunciation_id,
             )
+            retry_session_id = self.last_session_id
             tts_ms += tts_ms_retry
             retry_duration = wav_duration_seconds(retry_wav)
             retry_audio_ok, _ = _check_pcm_integrity(retry_wav, retry_spoken)
@@ -2880,6 +3330,7 @@ class GradiumBridge:
                 ttfa_ms = retry_ttfa
                 retried_with_phonetics = bool(missing_drugs)
                 stt_cache_hit = self.last_stt_cache_hit
+                tts_session_id = retry_session_id
 
         ver_status: Literal["verified", "pending", "rejected"] = "verified" if passed else "rejected"
         if out_path is not None and ver_status == "verified" and self.allow_audio_export:
@@ -2899,6 +3350,7 @@ class GradiumBridge:
             stt_cache_hit=stt_cache_hit,
             pass1_passed=pass1_passed,
             retry_count=retry_count,
+            session_id=tts_session_id,
         )
 
     def synthesize_verified(
@@ -2913,6 +3365,7 @@ class GradiumBridge:
         verify_mode: str = "sync",
         on_audit_failure: Optional[Callable[[List[str]], None]] = None,
         audit_boost_mode: Literal["none", "formulary"] = "none",
+        pronunciation_id: Optional[str] = None,
     ) -> SynthesisResult:
         """Convenience alias for speak_and_verify() used by live probe scripts."""
         msg = raw_text if raw_text is not None else (text or "")
@@ -2925,4 +3378,5 @@ class GradiumBridge:
             verify_mode=verify_mode,
             on_audit_failure=on_audit_failure,
             audit_boost_mode=audit_boost_mode,
+            pronunciation_id=pronunciation_id,
         )

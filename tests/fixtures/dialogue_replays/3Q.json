@@ -1,0 +1,1 @@
+["Can I pick up my illiquids a few days early?", 1210, {"completion_tokens": 57, "prompt_tokens": 189, "total_tokens": 246}, "{\n  \"request_words\": \"\",\n  \"intent\": \"early_inquiry\",\n  \"items\": [],\n  \"rx\": [],\n  \"form\": \"none\",\n  \"escalation\": \"none\",\n  \"uncertain\": false\n}"]
