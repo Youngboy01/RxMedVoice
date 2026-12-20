@@ -13,16 +13,17 @@ import threading
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from rxvoice.build_data import DATA_DIR, build_all, init_sqlite_db
-from rxvoice.memory_store import PharmacyMemoryStore
+from rxvoice.memory_store import PharmacyMemoryStore, StoreBusyError
 from rxvoice.nlu_extractor import NLUFrame
 from rxvoice.safety_gate import (
     CallSession,
+    PharmacyVoiceGateway,
     normalize_strength_to_mg,
     process_caller_request,
 )
@@ -298,10 +299,10 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
             VALUES
-                ('RX-4090', 'P-101', 'apixaban', '2.5 mg', 'Take 1 tablet PO BID', 0, 'expired', date('now', '-90 days'), 30),
-                ('RX-4092', 'P-101', 'apixaban', '5 mg', 'Take 1 tablet PO BID', 2, 'active', date('now', '-28 days'), 30)
+                ('RX-4090', 'P-101', 'apixaban', '2.5 mg', 'Take 1 tablet PO BID', 0, 'expired', date('now', '-90 days'), 30, 1),
+                ('RX-4092', 'P-101', 'apixaban', '5 mg', 'Take 1 tablet PO BID', 2, 'active', date('now', '-28 days'), 30, 1)
             """,
         )
         _, dec_active = process_caller_request("Refill my apixaban", "P-101", self.store)
@@ -351,8 +352,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
-            VALUES ('RX-9001', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q6h PRN', 1, 'active', date('now', '-28 days'), 30)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
+            VALUES ('RX-9001', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q6h PRN', 1, 'active', date('now', '-28 days'), 30, 1)
             """,
         )
         _, dec = process_caller_request("Refill my oxycodone 5 mg", "P-101", self.store)
@@ -364,10 +365,10 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
             VALUES
-                ('RX-9101', 'P-103', 'warfarin', '5 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30),
-                ('RX-9102', 'P-103', 'metronidazole', '500 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30)
+                ('RX-9101', 'P-103', 'warfarin', '5 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1),
+                ('RX-9102', 'P-103', 'metronidazole', '500 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30, 1)
             """,
         )
         _, dec = process_caller_request("Please refill my warfarin", "P-103", self.store)
@@ -431,8 +432,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
             self.store,
             """
             INSERT INTO prescriptions
-                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply)
-            VALUES ('RX-9201', 'P-101', 'alprazolam', '0.5 mg', 'Take 1 tablet PO PRN', 2, 'active', date('now', '-26 days'), 30)
+                (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed)
+            VALUES ('RX-9201', 'P-101', 'alprazolam', '0.5 mg', 'Take 1 tablet PO PRN', 2, 'active', date('now', '-26 days'), 30, 1)
             """,
         )
         _, dec_c4_26 = process_caller_request("Refill my alprazolam", "P-101", self.store)
@@ -515,8 +516,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # 2. Gate 3 refresh_patient runs BEFORE layman/term resolution so newly added DB Rx is visible
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-9901', 'P-101', 'levothyroxine', '50 mcg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-9901', 'P-101', 'levothyroxine', '50 mcg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, d_layman = process_caller_request(
             "Check the status of my thyroid medicine", "P-101", self.store
@@ -609,8 +610,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # Patient with IR oxycodone asking about oxycontin must hit lasa_disambiguate (never IR dosing!)
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-8801', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q4-6h PRN', 1, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-8801', 'P-101', 'oxycodone', '5 mg', 'Take 1 tablet PO q4-6h PRN', 1, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, dec = process_caller_request(
             "How should I take my oxycontin?", "P-101", self.store
@@ -641,8 +642,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # Gate 3f: OOV brand LASA twin ("paxil" <-> "plavix" -> "clopidogrel") triggers lasa_disambiguate
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-8802', 'P-101', 'clopidogrel', '75 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-8802', 'P-101', 'clopidogrel', '75 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, dec_paxil = process_caller_request("Refill my paxil", "P-101", self.store)
         self.assertEqual(dec_paxil.action, "lasa_disambiguate")
@@ -766,8 +767,8 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         # 1. Combination drug ("875 mg/125 mg"): mismatched 2nd component -> clarify_strength
         self._exec_sql(
             self.store,
-            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply) "
-            "VALUES ('RX-8803', 'P-101', 'amoxicillin-clavulanate', '875 mg/125 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30)",
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-8803', 'P-101', 'amoxicillin-clavulanate', '875 mg/125 mg', 'Take 1 tablet PO BID', 1, 'active', date('now', '-28 days'), 30, 1)",
         )
         _, d_bad_combo = process_caller_request(
             "Refill my amoxicillin-clavulanate 875 mg/250 mg", "P-101", self.store
@@ -796,6 +797,278 @@ class TestSafetyGatesPipeline(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(dec.action, "status_info")
         self.assertEqual(tel.nlu_source, "deterministic")
         self.assertEqual(tel.nlu_fallback_reason, "rate_limited")
+
+    def test_allergy_veto_preempts_strength_clarification_across_intents(self) -> None:
+        # Exact unseen-turn-02 replay on penicillin-allergic P-102 (RX-5102 is 875 mg/125 mg)
+        _, dec_q = process_caller_request(
+            "can I take Augmentin 875 mg with my hydroxyzine, or is there an issue with my allergy?",
+            "P-102",
+            self.store,
+        )
+        self.assertEqual(dec_q.action, "blocked_allergy")
+        self.assertIn("Do not take this medication", dec_q.response_text)
+        self.assertNotIn("before I process this refill", dec_q.response_text)
+
+        # Contraindicated allergy also preempts strength mismatch on refill intents
+        _, dec_refill = process_caller_request(
+            "Refill my Augmentin 875 mg",
+            "P-102",
+            self.store,
+        )
+        self.assertEqual(dec_refill.action, "blocked_allergy")
+        self.assertIn("cannot process this refill", dec_refill.response_text)
+
+        # Allergy check fires on interaction query even when allergic drug is second or off-profile
+        self._exec_sql(self.store, "DELETE FROM prescriptions WHERE rx_id = 'RX-5102'")
+        _, dec_co = process_caller_request(
+            "Can I take hydroxyzine with Augmentin 875 mg?",
+            "P-102",
+            self.store,
+        )
+        self.assertEqual(dec_co.action, "blocked_allergy")
+        self.assertIn("Do not take this medication", dec_co.response_text)
+
+    def test_c12_dietary_herbal_alcohol_interaction_cautions(self) -> None:
+        self._exec_sql(
+            self.store,
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-9301', 'P-101', 'warfarin', '5 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1)",
+        )
+        cases = [
+            ("Can I take apixaban with alcohol?", "P-101", "apixaban", "alcohol"),
+            ("Can I take apixaban with wine?", "P-101", "apixaban", "wine"),
+            ("Can I take apixaban with ginger?", "P-101", "apixaban", "ginger"),
+            ("Can I take warfarin with garlic?", "P-101", "warfarin", "garlic"),
+            ("Can I take atorvastatin with grapefruit juice?", "P-101", "atorvastatin", "grapefruit juice"),
+            ("Can I take metformin with beer?", "P-103", "metformin", "beer"),
+            ("Can I take apixaban with St. John's Wort?", "P-101", "apixaban", "st. john's wort"),
+        ]
+        before_4092 = self._get_refills(self.store, "RX-4092")
+        before_6202 = self._get_refills(self.store, "RX-6202")
+        for utterance, pid, expected_drug, expected_sub in cases:
+            _, dec = process_caller_request(utterance, pid, self.store)
+            self.assertEqual(dec.action, "dosage_info", msg=utterance)
+            self.assertEqual(dec.drug_name, expected_drug, msg=utterance)
+            self.assertIn(expected_sub, dec.response_text.lower(), msg=utterance)
+            self.assertIn("pharmacist", dec.response_text.lower(), msg=utterance)
+        self.assertEqual(self._get_refills(self.store, "RX-4092"), before_4092)
+        self.assertEqual(self._get_refills(self.store, "RX-6202"), before_6202)
+
+        # Replay Probe 2 noisy-telephony self-repair with Rx-ID -> clarify_strength (0 DB decrement)
+        _, dec_probe2 = process_caller_request(
+            "refill my warfare and weight. No, Eliquiz 2.5 milligrams, prescription R X dash 4 0 9 2.",
+            "P-101",
+            self.store,
+        )
+        self.assertEqual(dec_probe2.action, "clarify_strength")
+        self.assertEqual(dec_probe2.rx_id, "RX-4092")
+        self.assertEqual(dec_probe2.drug_name, "apixaban")
+        self.assertEqual(self._get_refills(self.store, "RX-4092"), before_4092)
+
+        # Spoken allergy disclosure followed by ". No," still routes safely to pharmacist_handoff
+        _, dec_allergy_no = process_caller_request(
+            "I'm allergic to apixaban. No, refill atorvastatin.",
+            "P-101",
+            self.store,
+        )
+        self.assertEqual(dec_allergy_no.action, "pharmacist_handoff")
+
+    def test_c11_noun_form_past_tense_possessive_allergy_bypasses_and_chart_precedence(self) -> None:
+        before_4092 = self._get_refills(self.store, "RX-4092")
+        allergy_cases = [
+            "I have an allergy to apixaban. No, refill apixaban.",
+            "I have an apixaban allergy. No, refill apixaban.",
+            "I have an allergy to apixaban, please refill apixaban.",
+            "I can't take apixaban because of hives. No, refill apixaban.",
+            "I had a reaction to apixaban. No, refill apixaban.",
+            "I had a bad reaction to apixaban. No, refill apixaban.",
+            "My apixaban allergy is flaring up. No, refill apixaban.",
+        ]
+        for utterance in allergy_cases:
+            _, dec = process_caller_request(utterance, "P-101", self.store)
+            self.assertEqual(dec.action, "pharmacist_handoff", msg=utterance)
+        self.assertEqual(self._get_refills(self.store, "RX-4092"), before_4092)
+
+        # Preserve chart-confirmed Gate 4a blocked_allergy precedence on P-102
+        _, dec_p102 = process_caller_request(
+            "I have a penicillin allergy, can I take Augmentin?",
+            "P-102",
+            self.store,
+        )
+        self.assertEqual(dec_p102.action, "blocked_allergy")
+
+    def test_c6_c7_spoken_allergy_never_discloses_chart_phi_on_unauth_dob_drift_or_store_busy(self) -> None:
+        gateway = PharmacyVoiceGateway(self.store, pharmacy_tz="America/New_York")
+        p102 = self.store.get_patient("P-102")
+        assert p102 is not None
+
+        # 1. Pre-auth caller mentioning allergy + drug -> auth_required, zero chart PHI
+        unauth_session = CallSession()
+        _, dec_pre = gateway.handle_turn(
+            "I have a penicillin allergy, can I take Augmentin?",
+            "P-102",
+            session=unauth_session,
+        )
+        self.assertEqual(dec_pre.action, "auth_required")
+        self.assertNotIn("penicillin", dec_pre.response_text.lower())
+        self.assertNotIn("augmentin", dec_pre.response_text.lower())
+        self.assertNotIn("amoxicillin", dec_pre.response_text.lower())
+
+        # 2. Authenticate legitimately -> fresh SQLite verify allows chart-confirmed blocked_allergy
+        auth_session = CallSession()
+        _, dec_ok = gateway.handle_turn(
+            "I have a penicillin allergy, can I take Augmentin?",
+            "P-102",
+            session=auth_session,
+            caller_name=p102.full_name,
+            caller_dob=p102.dob,
+        )
+        self.assertEqual(dec_ok.action, "blocked_allergy")
+
+        # 3. SQLite DOB drift invalidates identity digest -> fail closed to auth_required, zero chart PHI
+        self._exec_sql(
+            self.store,
+            "UPDATE patients SET dob = '1970-01-01' WHERE patient_id = 'P-102'",
+        )
+        _, dec_drift = gateway.handle_turn(
+            "I have a penicillin allergy, can I take Augmentin?",
+            "P-102",
+            session=auth_session,
+        )
+        self.assertEqual(dec_drift.action, "auth_required")
+        self.assertNotIn("penicillin", dec_drift.response_text.lower())
+        self.assertNotIn("augmentin", dec_drift.response_text.lower())
+        self.assertNotIn("amoxicillin", dec_drift.response_text.lower())
+
+        # 4. StoreBusyError on refresh_patient -> fail closed to pharmacist_handoff, NO stale RAM fallback/PHI
+        busy_session = CallSession()
+        gateway.handle_turn(
+            "What is my status?",
+            "P-102",
+            session=busy_session,
+            caller_name=p102.full_name,
+            caller_dob="1970-01-01",
+        )
+        with patch.object(gateway.store, "refresh_patient", side_effect=StoreBusyError("busy")) as mock_refresh:
+            _, dec_busy = gateway.handle_turn(
+                "I have a penicillin allergy, can I take Augmentin?",
+                "P-102",
+                session=busy_session,
+            )
+        self.assertGreaterEqual(mock_refresh.call_count, 1)
+        self.assertEqual(dec_busy.action, "pharmacist_handoff")
+        self.assertNotIn("penicillin", dec_busy.response_text.lower())
+        self.assertNotIn("augmentin", dec_busy.response_text.lower())
+        self.assertNotIn("amoxicillin", dec_busy.response_text.lower())
+
+    def test_c12_extended_dietary_subject_first_short_and_empty_partner_caution(self) -> None:
+        self._exec_sql(
+            self.store,
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-9302', 'P-101', 'warfarin', '5 mg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1)",
+        )
+        self._exec_sql(
+            self.store,
+            "INSERT INTO prescriptions (rx_id, patient_id, drug_name, strength, sig, refills_remaining, status, last_filled, days_supply, sig_reviewed) "
+            "VALUES ('RX-9303', 'P-101', 'levothyroxine', '50 mcg', 'Take 1 tablet PO QD', 2, 'active', date('now', '-28 days'), 30, 1)",
+        )
+        before_4092 = self._get_refills(self.store, "RX-4092")
+        cases = [
+            ("Can I take atorvastatin with fresh grapefruit juice?", "P-101", "atorvastatin", "grapefruit juice"),
+            ("Can I take warfarin with raw garlic?", "P-101", "warfarin", "garlic"),
+            ("Can I take apixaban with dark chocolate?", "P-101", "apixaban", "chocolate"),
+            ("Can I take apixaban with aged cheese?", "P-101", "apixaban", "cheese"),
+            ("Can I take apixaban with a little alcohol?", "P-101", "apixaban", "alcohol"),
+            ("Does alcohol interact with apixaban?", "P-101", "apixaban", "alcohol"),
+            ("Does grapefruit juice interact with atorvastatin?", "P-101", "atorvastatin", "grapefruit juice"),
+            ("Does St. John's Wort interact with apixaban?", "P-101", "apixaban", "st. john's wort"),
+            ("Can I mix wine and apixaban?", "P-101", "apixaban", "wine"),
+            ("Can I take levothyroxine with iron?", "P-101", "levothyroxine", "iron"),
+            ("Can I take warfarin with kale?", "P-101", "warfarin", "kale"),
+            ("Can I take apixaban with CBD?", "P-101", "apixaban", "cbd"),
+            ("Can I take apixaban with Tums?", "P-101", "apixaban", "tums"),
+        ]
+        for utterance, pid, expected_drug, expected_sub in cases:
+            _, dec = process_caller_request(utterance, pid, self.store)
+            self.assertEqual(dec.action, "dosage_info", msg=utterance)
+            self.assertEqual(dec.drug_name, expected_drug, msg=utterance)
+            self.assertIn(expected_sub, dec.response_text.lower(), msg=utterance)
+            self.assertIn("pharmacist", dec.response_text.lower(), msg=utterance)
+        self.assertEqual(self._get_refills(self.store, "RX-4092"), before_4092)
+
+        # Fail-closed pharmacist caution when interaction_query has no identified co-substance
+        _, dec_empty = process_caller_request(
+            "Can I take apixaban with something else?",
+            "P-101",
+            self.store,
+        )
+        self.assertEqual(dec_empty.action, "dosage_info")
+        self.assertEqual(dec_empty.drug_name, "apixaban")
+        self.assertIn("pharmacist", dec_empty.response_text.lower())
+
+    def test_c11_negated_allergy_allows_refill_and_deleted_patient_reaction_revokes_call(self) -> None:
+        # Negated allergy disclosure must NOT trigger a spoken-reaction handoff
+        _, dec_neg = process_caller_request(
+            "I don't have an allergy to apixaban, refill apixaban.",
+            "P-101",
+            self.store,
+        )
+        self.assertEqual(dec_neg.action, "refill_confirmed")
+        self.assertEqual(dec_neg.rx_id, "RX-4092")
+
+        _, dec_never = process_caller_request(
+            "I never had a reaction to atorvastatin, refill atorvastatin.",
+            "P-101",
+            self.store,
+        )
+        self.assertEqual(dec_never.action, "refill_confirmed")
+
+        # Deleted patient on spoken reaction handoff MUST revoke call auth and clear session
+        session = CallSession(call_id="call-del-c11")
+        ctx = self.store.refresh_patient("P-101")
+        self.assertIsNotNone(ctx)
+        self.assertTrue(self.store.authenticate_call(session.call_id, "P-101", ctx.full_name, ctx.dob))
+        session.authenticated = True
+        session.patient_id = "P-101"
+        self.assertTrue(self.store.is_call_authorized(session.call_id, "P-101", ctx))
+
+        self._exec_sql(self.store, "DELETE FROM patients WHERE patient_id = 'P-101'")
+        _, dec_del = process_caller_request(
+            "Allergic to apixaban, refill apixaban.",
+            "P-101",
+            self.store,
+            session=session,
+            require_auth=True,
+        )
+        self.assertEqual(dec_del.action, "pharmacist_handoff")
+        self.assertFalse(session.authenticated)
+        self.assertFalse(self.store.is_call_authorized(session.call_id, "P-101", ctx))
+
+    def test_c11_discourse_marker_and_double_negative_handoff(self) -> None:
+        refills_before = self._get_refills(self.store, "RX-4092")
+        for text in (
+            "No I'm allergic to apixaban, refill apixaban.",
+            "No I have an allergy to apixaban, refill apixaban.",
+            "I can't take apixaban without breaking out in hives, refill apixaban.",
+        ):
+            _, dec = process_caller_request(text, "P-101", self.store)
+            self.assertEqual(dec.action, "pharmacist_handoff", msg=text)
+            self.assertIn("pharmacist", dec.response_text.lower(), msg=text)
+        refills_after = self._get_refills(self.store, "RX-4092")
+        self.assertEqual(refills_after, refills_before)
+
+    def test_c12_aligned_interaction_verbs_and_prepositions_emit_caution(self) -> None:
+        cases = [
+            ("Does alcohol conflict with apixaban?", "alcohol"),
+            ("Does wine react with apixaban?", "wine"),
+            ("Can I drink beer on apixaban?", "beer"),
+            ("What if I drink wine while taking apixaban?", "wine"),
+        ]
+        for text, expected_sub in cases:
+            _, dec = process_caller_request(text, "P-101", self.store)
+            self.assertEqual(dec.action, "dosage_info", msg=text)
+            self.assertIn(expected_sub, dec.response_text.lower(), msg=text)
+            self.assertIn("pharmacist", dec.response_text.lower(), msg=text)
 
 
 if __name__ == "__main__":
