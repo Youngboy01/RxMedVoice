@@ -177,6 +177,7 @@ class OfferToken:
     playback_generation: int
     requires_playback_gate: bool
     expires_at_mono: float
+    review_only: bool = False
     spent: bool = False
     drug_name: str = ""
     strength: str = ""
@@ -293,6 +294,23 @@ class RefillFulfillmentSink(Protocol):
         dea_schedule: str,
     ) -> dict:
         ...
+
+
+class SyntheticFulfillment:
+    """Explicit demo policy. Never install this in the supervised gateway."""
+
+    def __init__(self, *, review_all=False):
+        self.review_all = review_all
+
+    def needs_review(self, schedule, rx):
+        # Fictional pharmacy policy: review the final authorization before renewal.
+        return self.review_all or schedule != "UNSCHEDULED" or rx["refills_remaining"] == 1
+
+    def submit(self, store, *, offer, **kwargs):
+        if offer is None or offer.review_only != self.needs_review(offer.dea_schedule, kwargs["rx"]):
+            return {"ok": False, "reason": "profile_changed"}
+        sink = PendingRequestSink() if offer.review_only else LegacyDirectSink()
+        return sink.submit(store, offer=offer, **kwargs)
 
 
 class LegacyDirectSink:
@@ -716,11 +734,10 @@ def _finalize_session_decision(
                 rx_id=decision.rx_id,
                 drug_name=decision.drug_name,
                 response_text=(
-                    "I am requesting a transfer to a live pharmacist right now "
-                    "to make sure you get the right help. Please stay on the line."
+                    "Please contact a pharmacist directly. Live transfer is unavailable."
                 ),
                 critical_tokens=[],
-                transfer_state="requested",
+                transfer_state="unavailable",
             )
     else:
         session.consecutive_stalls = 0
@@ -872,11 +889,10 @@ def _escalation_decision(route: str, rx_id: Optional[str] = None) -> Optional[Sa
             action="pharmacist_handoff",
             rx_id=rx_id,
             response_text=(
-                "I am requesting a transfer to a live pharmacist right now. "
-                "Please stay on the line while we connect your call."
+                "Please contact a pharmacist directly. Live transfer is unavailable."
             ),
             critical_tokens=[],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
     return None
 
@@ -1202,10 +1218,10 @@ def _evaluate_allergy_veto(
                     drug_name=drug_label,
                     response_text=(
                         f"Your allergy profile requires verification before I can safely advise on or refill {drug_desc}. "
-                        "I am requesting a pharmacist to review this with you."
+                        "Please contact a pharmacist directly."
                     ),
                     critical_tokens=[t for t in (drug_label, strength) if t],
-                    transfer_state="requested",
+                    transfer_state="unavailable",
                 ),
                 drug_label,
             )
@@ -1220,6 +1236,9 @@ def _format_sink_failure(
     drug: str,
     strength: str,
 ) -> SafetyDecision:
+    if reason == "pending_review":
+        return SafetyDecision(action="pending_review", rx_id=rx_code, drug_name=drug,
+                              response_text="A pharmacist review is already pending. No refill was processed.")
     if reason == "prescription_expired":
         return SafetyDecision(
             action="blocked_expired",
@@ -1291,16 +1310,16 @@ def _format_sink_failure(
             drug_name=drug,
             response_text=(
                 f"I cannot complete prescription {rx_code} for {drug} {strength} automatically right now. "
-                "I am requesting a pharmacist to assist you."
+                "Please contact a pharmacist directly."
             ),
             critical_tokens=[rx_code, drug],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
     return SafetyDecision(
         action="not_found",
         rx_id=rx_code,
         drug_name=drug,
-        response_text="I could not verify the refill update in our system. Let me request a pharmacist.",
+        response_text="I could not verify the refill update in our system. Please contact a pharmacist directly.",
         critical_tokens=[rx_code, drug],
     )
 
@@ -1420,6 +1439,9 @@ def _process_caller_request_core(
     is_final: bool = True,
 ) -> Tuple[ExtractedRequest, SafetyDecision]:
     kg = store.kg
+    if isinstance(sink, SyntheticFulfillment):
+        if not require_auth or not require_confirmation or session is None:
+            raise ValueError("Synthetic fulfillment requires an authenticated confirmation flow")
     active_sink: RefillFulfillmentSink = sink if sink is not None else LegacyDirectSink()
     active_call_id = session.call_id if session is not None else str(uuid.uuid4())
     ephemeral_auth_call_id: Optional[str] = None
@@ -1478,7 +1500,7 @@ def _process_caller_request_core(
             action=em.action,
             response_text=em.response_text,
             critical_tokens=list(em.critical_tokens),
-            transfer_state=("requested" if em.action == "pharmacist_handoff" else None),
+            transfer_state=("unavailable" if em.action == "pharmacist_handoff" else None),
         )
 
     # Partial transcripts only execute Gate 0 (H8)
@@ -1523,9 +1545,9 @@ def _process_caller_request_core(
             req = ExtractedRequest(raw_transcript, "unknown", None, None, [])
             return req, SafetyDecision(
                 action="pharmacist_handoff",
-                response_text="I am requesting a transfer to a live pharmacist right now. Please stay on the line.",
+                response_text="Please contact a pharmacist directly.",
                 critical_tokens=[],
-                transfer_state="requested",
+                transfer_state="unavailable",
             )
 
         if verified:
@@ -1566,7 +1588,7 @@ def _process_caller_request_core(
                         action=em_res.action,
                         response_text=em_res.response_text,
                         critical_tokens=list(em_res.critical_tokens),
-                        transfer_state=("requested" if em_res.action == "pharmacist_handoff" else None),
+                        transfer_state=("unavailable" if em_res.action == "pharmacist_handoff" else None),
                     )
                 det_res = DeterministicNLUExtractor(kg=kg).extract(
                     residual,
@@ -1587,9 +1609,9 @@ def _process_caller_request_core(
                     return req, SafetyDecision(
                         action="pharmacist_handoff",
                         rx_id=det_res.rx_id,
-                        response_text="I have not processed any refill. Let me request a pharmacist to assist you right away.",
+                        response_text="I have not processed any refill. Please contact a pharmacist directly.",
                         critical_tokens=[],
-                        transfer_state="requested",
+                        transfer_state="unavailable",
                     )
                 if (
                     det_res.intent != "unknown"
@@ -1619,9 +1641,9 @@ def _process_caller_request_core(
                 _clear_pending_session(session, reset_stalls=True)
                 return req, SafetyDecision(
                     action="pharmacist_handoff",
-                    response_text="I could not verify your identity. I am requesting a live pharmacist to assist you.",
+                    response_text="I could not verify your identity. Please contact a pharmacist directly.",
                     critical_tokens=[],
-                    transfer_state="requested",
+                    transfer_state="unavailable",
                 )
             return req, SafetyDecision(
                 action="auth_required",
@@ -1656,6 +1678,11 @@ def _process_caller_request_core(
                 response_text="I cancelled that request. What else can I help with?",
                 critical_tokens=[],
             )
+        if (dtmf_digit is None and not offer.spent and time.monotonic() < offer.expires_at_mono
+                and re.fullmatch(r"\s*(?:yes|yeah|yep|ok(?:ay)?|sure)[.! ]*", raw_transcript, re.I)):
+            return ExtractedRequest(raw_transcript, "unknown", None, None, []), SafetyDecision(
+                action="clarify_intent",
+                response_text="Please say confirm refill or press 1 to proceed, or say cancel.")
         if dtmf_digit == "1" or _is_closed_voice_confirmation(raw_transcript):
             now_m = time.monotonic()
             gate_ok = True
@@ -1756,6 +1783,10 @@ def _process_caller_request_core(
         if replay:
             return ExtractedRequest("", "unknown", None, None, []), replay
 
+    if (isinstance(active_sink, SyntheticFulfillment) and not resumed_from_mfa
+            and _is_closed_voice_confirmation(raw_transcript)):
+        return ExtractedRequest("", "unknown", None, None, []), SafetyDecision(
+            action="clarify_intent", response_text="No valid offer is waiting. Please request a refill first.")
     if dtmf_digit is not None and not raw_transcript.strip() and not resumed_from_mfa:
         waiting = session is not None and session.pending_action == "clarify_product"
         message = ("Please read the medication name and strength from the label."
@@ -1912,9 +1943,9 @@ def _process_caller_request_core(
                         req = ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, None, list(frame.target_drugs))
                         return req, SafetyDecision(
                             action="pharmacist_handoff",
-                            response_text="I am requesting a transfer to a live pharmacist right now. Please stay on the line.",
+                            response_text="Please contact a pharmacist directly.",
                             critical_tokens=[],
-                            transfer_state="requested",
+                            transfer_state="unavailable",
                         )
                 if verified:
                     if session is not None:
@@ -1945,9 +1976,9 @@ def _process_caller_request_core(
                                 _clear_pending_session(session, reset_stalls=True)
                                 return req, SafetyDecision(
                                     action="pharmacist_handoff",
-                                    response_text="I could not verify your identity. I am requesting a live pharmacist to assist you.",
+                                    response_text="I could not verify your identity. Please contact a pharmacist directly.",
                                     critical_tokens=[],
-                                    transfer_state="requested",
+                                    transfer_state="unavailable",
                                 )
                     # Uniform pre-auth prompt regardless of whether patient_id exists (zero existence oracle, C6)
                     return req, SafetyDecision(
@@ -1984,11 +2015,10 @@ def _process_caller_request_core(
             action="pharmacist_handoff",
             rx_id=frame.rx_id,
             response_text=(
-                "I have not processed any refill. Let me request a pharmacist "
-                "to help with that request right away."
+                "I have not processed any refill. Please contact a pharmacist directly."
             ),
             critical_tokens=[],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
 
     _spoken_reaction_hit = bool(
@@ -2006,9 +2036,9 @@ def _process_caller_request_core(
             req = ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, None, list(frame.target_drugs))
             return req, SafetyDecision(
                 action="pharmacist_handoff",
-                response_text="Our prescription system is temporarily busy. I am requesting a pharmacist to help you.",
+                response_text="Our prescription system is temporarily busy. Please contact a pharmacist directly.",
                 critical_tokens=[],
-                transfer_state="requested",
+                transfer_state="unavailable",
             )
 
     if fresh_ctx is None:
@@ -2029,10 +2059,10 @@ def _process_caller_request_core(
                 rx_id=frame.rx_id,
                 response_text=(
                     "Because you mentioned a possible allergy or reaction, I have not processed any refill. "
-                    "I am requesting a pharmacist to review this with you right away."
+                    "Please contact a pharmacist directly."
                 ),
                 critical_tokens=[],
-                transfer_state="requested",
+                transfer_state="unavailable",
             )
         req = ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, None, list(frame.target_drugs))
         return req, SafetyDecision(
@@ -2123,13 +2153,22 @@ def _process_caller_request_core(
             rx_id=frame.rx_id,
             response_text=(
                 "Because you mentioned a possible allergy or reaction, I have not processed any refill. "
-                "I am requesting a pharmacist to review this with you right away."
+                "Please contact a pharmacist directly."
             ),
             critical_tokens=[],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
 
     patient_rx_drugs = [rx["drug_name"] for rx in ctx.prescriptions]
+
+    # Check the original words even when the model drops a qualifier or suggests a write.
+    from .request_policy import assess_request, conflicts_with_class
+    request_text = frame.original if resumed_from_mfa else raw_transcript
+    restriction = assess_request(request_text, frame, kg)
+    if restriction:
+        _clear_pending_session(session)
+        return (ExtractedRequest(frame.cleaned_text, frame.intent, frame.rx_id, None, frame.target_drugs),
+                SafetyDecision(action=restriction.action, response_text=restriction.message))
 
     # Zero-PHI speaker-mismatch handler (e.g. "Actually no, that's my husband's medicine. I need the cholesterol one.")
     # Always clears any pending offer/medication and asks to confirm a replacement locally (never auto-refilling).
@@ -2809,7 +2848,7 @@ def _process_caller_request_core(
             action="not_found",
             drug_name=best_drug,
             rx_id=rx_id,
-            response_text="I could not find a matching prescription on your profile. Let me request a pharmacist.",
+            response_text="I could not find a matching prescription on your profile. Please contact a pharmacist directly.",
             critical_tokens=[],
         )
         return req, _finalize_session_decision(
@@ -2928,10 +2967,10 @@ def _process_caller_request_core(
                 drug_name=drug,
                 response_text=(
                     f"Prescription {rx_code} for {drug} {strength} is {rx_status} or pending pharmacist review, "
-                    f"so I cannot read dosing instructions. {guidance} I am requesting a pharmacist."
+                    f"so I cannot read dosing instructions. {guidance} Please contact a pharmacist directly."
                 ).strip(),
                 critical_tokens=[rx_code, drug, strength],
-                transfer_state="requested",
+                transfer_state="unavailable",
             )
             return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
@@ -2971,6 +3010,11 @@ def _process_caller_request_core(
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
+    if conflicts_with_class(request_text, drug, kg):
+        _clear_pending_session(session)
+        return req, SafetyDecision(action="clarify_mismatch",
+            response_text="The medication description does not match the prescription. Please check the name and number on the label.")
+
     # 4c. Refill-Only H2, M5, C10, C12 Statutory & Pro-DUR Vetoes
     if not is_rx_active:
         if matched_rx.get("status") == "expired" or is_expired_by_date:
@@ -2991,10 +3035,10 @@ def _process_caller_request_core(
             drug_name=drug,
             response_text=(
                 f"Prescription {rx_code} for {drug} {strength} is currently {matched_rx.get('status')}. "
-                "I am requesting a pharmacist to help you."
+                "Please contact a pharmacist directly."
             ),
             critical_tokens=[rx_code, drug],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
@@ -3005,10 +3049,10 @@ def _process_caller_request_core(
             drug_name=drug,
             response_text=(
                 f"Prescription {rx_code} for {drug} {strength} requires pharmacist direction review "
-                "before it can be refilled. I am requesting a pharmacist."
+                "before it can be refilled. Please contact a pharmacist directly."
             ),
             critical_tokens=[rx_code, drug],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
@@ -3022,10 +3066,10 @@ def _process_caller_request_core(
             drug_name=drug,
             response_text=(
                 f"Prescription {rx_code} for {drug} {strength} has specialized dosing instructions "
-                "that require pharmacist review. I am requesting a pharmacist."
+                "that require pharmacist review. Please contact a pharmacist directly."
             ),
             critical_tokens=[rx_code, drug],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
@@ -3052,10 +3096,10 @@ def _process_caller_request_core(
             drug_name=drug,
             response_text=(
                 f"I cannot verify the controlled-substance classification for {drug} {strength}. "
-                "I am requesting a pharmacist to review this prescription."
+                "Please contact a pharmacist directly."
             ),
             critical_tokens=[rx_code, drug],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
@@ -3070,10 +3114,10 @@ def _process_caller_request_core(
             drug_name=drug,
             response_text=(
                 f"Prescription {rx_code} for {drug} {strength} is a controlled medication "
-                "that requires pharmacist and prescription monitoring review. I am requesting a pharmacist."
+                "that requires pharmacist and prescription monitoring review. Please contact a pharmacist directly."
             ),
             critical_tokens=[rx_code, drug, strength],
-            transfer_state="requested",
+            transfer_state="unavailable",
         )
         return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
@@ -3177,10 +3221,10 @@ def _process_caller_request_core(
                 drug_name=drug,
                 response_text=(
                     f"Your profile includes a medication ({produr_screen.unmapped_drugs[0]}) that cannot be "
-                    "automatically screened for interactions. I am requesting a pharmacist to review this refill."
+                    "automatically screened for interactions. Please contact a pharmacist directly."
                 ),
                 critical_tokens=[drug, produr_screen.unmapped_drugs[0]],
-                transfer_state="requested",
+                transfer_state="unavailable",
             )
             return req, _finalize_session_decision(session, prev_pending_action, frame, dec, best_drug=drug)
 
@@ -3193,16 +3237,26 @@ def _process_caller_request_core(
     # -----------------------------------------------------------------------
     # Stage 3: Mandatory Confirmation OfferToken (C3) or Atomic Sink Execution
     # -----------------------------------------------------------------------
+    if require_confirmation or is_fuzzy_only or intent == "early_inquiry" or frame.inquiry_only:
+        if isinstance(active_sink, SyntheticFulfillment) and store.review_pending(patient_id, rx_code):
+            _clear_pending_session(session)
+            return req, _format_sink_failure("pending_review", {}, rx_code=rx_code,
+                                             drug=drug, strength=strength)
+        issue = store._validate_rx_eligibility_in_tx(
+            matched_rx, business_date=business_date, min_elapsed_pct=min_elapsed_pct,
+            dea_schedule=dea_schedule)
+        if issue:
+            _clear_pending_session(session)
+            return req, _format_sink_failure(issue["reason"], issue, rx_code=rx_code,
+                                             drug=drug, strength=strength)
     if intent=="early_inquiry" or frame.inquiry_only:
         _clear_pending_session(session)
-        issue = store._validate_rx_eligibility_in_tx(matched_rx, business_date=business_date,
-                    min_elapsed_pct=min_elapsed_pct,dea_schedule=dea_schedule)
-        if issue:
-            return req, _format_sink_failure(issue["reason"],issue,rx_code=rx_code,drug=drug,strength=strength)
         return req, SafetyDecision(action="eligibility_info",rx_id=rx_code,drug_name=drug,
             response_text="You can request a refill now. I haven't submitted anything. To go ahead, say refill and the prescription number.",
             critical_tokens=[])
     if require_confirmation or is_fuzzy_only:
+        review_only = isinstance(active_sink, PendingRequestSink) or (
+            isinstance(active_sink, SyntheticFulfillment) and active_sink.needs_review(dea_schedule, matched_rx))
         if session is not None:
             session._receipt = None
             pb_gen = (playback_gate.begin_playback() if hasattr(playback_gate, "begin_playback")
@@ -3222,6 +3276,7 @@ def _process_caller_request_core(
                 playback_generation=pb_gen,
                 requires_playback_gate=req_pb_gate,
                 expires_at_mono=time.monotonic() + DEFAULT_OFFER_TTL_SEC,
+                review_only=review_only,
                 spent=False,
                 drug_name=drug,
                 strength=strength,
@@ -3238,7 +3293,8 @@ def _process_caller_request_core(
             drug_name=drug,
             response_text=(
                 f"I found {drug} {strength}, prescription {rx_code}. {sig_text}. "
-                "Say confirm refill or press 1. Say cancel or press 2."
+                + ("This submits a request for pharmacist review only. " if review_only else "")
+                + "Say confirm refill or press 1. Say cancel or press 2."
             ),
             critical_tokens=[rx_code, drug, strength],
         )

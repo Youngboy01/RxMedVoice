@@ -99,4 +99,3 @@ class ReceiptTests(_IsolatedStoreMixin, unittest.TestCase):
         self.assertEqual(self._get_refills(self.store, "RX-4092"), 2)
         self.store.revoke_call(call.call_id)
         self.assertIsNone(recover_receipt(call, "P-101", self.store))
-

@@ -908,6 +908,14 @@ def _parse_spoken_integer_tokens(tokens: List[str]) -> Optional[int]:
     """Parse spoken English integer (0..999,999) from word tokens."""
     if not tokens:
         return None
+    # Never add adjacent dictated digits into a medication strength.
+    words = [t.lower() for t in tokens if t.lower() != "and"]
+    small = set(_NUMBER_WORD_ONES) | set(_NUMBER_WORD_TEENS) | set(_NUMBER_WORD_TENS)
+    for left, right in zip(words, words[1:]):
+        if left in small and right in small and not (
+            left in _NUMBER_WORD_TENS and _NUMBER_WORD_ONES.get(right, 0) > 0
+        ):
+            return None
     total = 0
     current = 0
     saw_any = False
@@ -1414,7 +1422,7 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
         is_dosage_cue = bool(
             re.search(
                 r"\b(?:how\s+many(?!\s+refills?)|how\s+should|when\s+should\s+i\s+take|can\s+i\s+take|should\s+i|"
-                r"is\s+it\s+(?:safe|okay)|what\s+if|dosage|dose|warning|interaction|interact|"
+                r"is\s+it\s+(?:safe|okay)|what\s+if|dosage|dose|instructions?|directions?|warning|interaction|interact|"
                 r"side\s+effect|with\s+it|without\s+food|with\s+food)\b",
                 masked,
             )
@@ -1457,7 +1465,13 @@ def detect_intent_with_flags(text: str) -> Tuple[str, List[str]]:
             affirmed.add("complaint")
         if is_interaction_cue:
             affirmed.add("interaction_query")
-        if is_dosage_cue:
+        count_request = re.search(
+            r"\bhow many (?:more )?(?:refills?|renewals?|times\b.{0,36}\b(?:refill|renew))\b", masked)
+        if count_request:
+            affirmed.add("status")
+        elif is_dosage_cue or re.search(
+            r"\bhow\s+(?:do|should|can|am)\s+i\s+(?:supposed\s+to\s+)?(?:take|use|apply|inject)\b", masked
+        ):
             affirmed.add("dosage_info")
         if is_status_cue and not (has_neg and not is_dosage_cue):
             affirmed.add("status")

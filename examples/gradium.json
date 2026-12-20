@@ -1,0 +1,44 @@
+[
+  {
+    "index": 0,
+    "action": "confirm_refill",
+    "key": "3e77933c011550190b3b6af59ae340192a2814f685aa7fbdc35e9ca2bdcb0a13",
+    "lookup_ms": 1606,
+    "status": "verified",
+    "pcm_ms": 1276,
+    "tts_ms": 7039,
+    "heard": "I found a Pixaban 5 milligrams prescription RX4092. take one tablet by mouth twice daily. say confirm refill or press one. say cancel or press two.",
+    "retries": 0,
+    "digest": "8dd6969476c503525fddc34b80c529898e7604606cbff0108c8375cf4162668f",
+    "ready_ms": 16325,
+    "spent": 11775
+  },
+  {
+    "index": 1,
+    "action": "refill_confirmed",
+    "key": "7da114ba8010cde5ebf9558efd3f6c5aba71979c74d908d3a349de07719ea05f",
+    "lookup_ms": 0,
+    "status": "verified",
+    "pcm_ms": 865,
+    "tts_ms": 5583,
+    "heard": "confirmed. I have refilled prescription RX 4092 for a Pixaban 5 milligrams. take one tablet by mouth twice daily. You have one refill remaining.",
+    "retries": 0,
+    "digest": "7e4706d0db1d52ea14bf7a190ea7483cc94389cf7023780be584076e779d2853",
+    "ready_ms": 12440,
+    "spent": 12005
+  },
+  {
+    "index": 2,
+    "action": "status_info",
+    "key": "002c15d9a49cc578b6ffe7f9dc128a7bd6a1083550508cb7fea81fb1dec4d94b",
+    "lookup_ms": 0,
+    "status": "verified",
+    "pcm_ms": 5819,
+    "tts_ms": 9250,
+    "heard": "prescription RX4092 for Apixaban 5 milligrams is active with one refill remaining.",
+    "retries": 0,
+    "digest": "17e8b45483b9c0187660b8d8f07c541b29f387c99ca38621ee0c737c5218d38a",
+    "ready_ms": 14180,
+    "spent": 12153
+  }
+]

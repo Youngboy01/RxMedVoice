@@ -149,8 +149,7 @@ _RESP_POISON_CONTROL = (
     "trouble breathing."
 )
 _RESP_PHARMACIST_HANDOFF = (
-    "I am requesting a transfer to a live pharmacist for you right now. "
-    "Please stay on the line while we connect your call."
+    "Please contact a pharmacist directly. I cannot transfer calls or arrange a live consultation."
 )
 
 
@@ -590,12 +589,22 @@ _REGIMEN_OR_HISTORY_ANCHOR_RE = re.compile(
 )
 
 _OVERDOSE_RULES: Tuple[_RuleSpec, ...] = (
+    # A completed exposure and a relative excess are enough even without a named drug.
+    _RuleSpec(
+        "overdose_ingestion", "excess_exposure",
+        re.compile(
+            r"\b(?:took|taken|swallowed|ingested|gave|injected|used|drank|administered|had)"
+            r"\s+(?:\w+\s+){0,3}?(?:too\s+(?:much|many)|more\s+(?:[\w-]+\s+){0,4}?than\s+"
+            r"(?:(?:i|he|she|was|were|the|my)\s+){0,3}(?:prescribed|directed|recommended|should|usual|supposed\s+to|meant\s+to))"
+            r"\b(?!\s+(?:time|money|water|food|coffee|sugar|photos|pictures)\b)"
+        ),
+    ),
     _RuleSpec(
         "overdose_ingestion",
         "overdose_double_or_wrong_dose",
         re.compile(
             r"\b(?:accidentally\s+)?(?:took|taken|swallowed|ingested|gave|had)\s+(?:\w+\s+){0,2}"
-            r"(?:a\s+)?(?:double\s+dose|two\s+doses|extra\s+dose|"
+            r"(?:a\s+)?(?:double\s+dose|two\s+doses|extra\s+(?:doses?|pills?|tablets?|capsules?|units?)|"
             r"too\s+many\s+(?:pills?|tablets?|capsules?|doses?)|"
             r"wrong\s+(?:medication|medicine|pills?|dose))\b"
         ),
@@ -629,7 +638,7 @@ _HUMAN_HANDOFF_RULES: Tuple[_RuleSpec, ...] = (
         "human_handoff",
         "human_handoff_direct",
         re.compile(
-            r"\b(?:transfer\s+me|live\s+pharmacist|human\s+please|operator\s+please|"
+            r"\b(?:(?:need|want|find|get)\s+(?:(?:me|a|the|my|live)\s+){0,3}pharmacist|transfer\s+me|live\s+pharmacist|human\s+please|operator\s+please|"
             r"let\s+me\s+talk\s+to\s+someone)\b"
         ),
     ),
@@ -642,6 +651,14 @@ _ACUTE_ADR_HANDOFF_RULES: Tuple[_RuleSpec, ...] = (
         re.compile(
             r"\b(?:not\s+sure|cannot\s+remember|forgot)\s+if\s+i\s+(?:already\s+)?took\s+"
             r"(?:my\s+|a\s+)?(?:dose|double\s+dose|pills?|medication|medicine)\b"
+        ),
+    ),
+    _RuleSpec(
+        "acute_adr_handoff", "uncertain_excess",
+        re.compile(
+            r"\b(?:not\s+sure|cannot\s+remember|unsure|forgot)\s+(?:if|whether)\s+"
+            r"(?:\w+\s+){0,4}(?:took|taken|had|used|swallowed|injected)\s+"
+            r"(?:\w+\s+){0,5}?(?:extra|double|more|too\s+(?:much|many))\b"
         ),
     ),
     _RuleSpec(
