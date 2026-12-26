@@ -37,3 +37,7 @@ fix.md
 # Local pilot dependencies and browser test output
 /local_asr/
 /.playwright-cli/
+
+# Local staging bundles and Windows shortcuts
+TensorTonic_Final/
+*.lnk
